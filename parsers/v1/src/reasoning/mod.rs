@@ -92,6 +92,10 @@ fn get_reasoning_parser_map() -> &'static HashMap<&'static str, ReasoningParserT
         map.insert("gemma-4", ReasoningParserType::Gemma4);
         // Block-structured, not a `<think>` prefix, so not a BasicReasoningParser.
         map.insert("inkling", ReasoningParserType::Inkling);
+        // Amazon Ergo uses `<ctrl1>...</ctrl2>` for reasoning (with `<ctrl1>`
+        // pre-filled by the chat template when thinking is enabled) and
+        // `<ctrl3>...<ctrl4>` for tool calls.
+        map.insert("ergo", ReasoningParserType::Ergo);
         map
     })
 }
@@ -200,6 +204,10 @@ pub enum ReasoningParserType {
     /// Inkling (thinkingmachines/Inkling-NVFP4): block-structured reasoning, tool-call
     /// blocks passed through verbatim. See [`crate::reasoning::inkling_parser`].
     Inkling,
+    /// Amazon Ergo (`Amazon-FMR/Ergo`): `<ctrl1>...</ctrl2>` reasoning blocks
+    /// (with `<ctrl1>` pre-filled in the prompt when thinking is enabled) and
+    /// `<ctrl3>...<ctrl4>` tool calls.
+    Ergo,
 }
 
 #[derive(std::fmt::Debug)]
@@ -362,6 +370,14 @@ impl ReasoningParserType {
             ReasoningParserType::Inkling => ReasoningParserWrapper {
                 parser: Box::new(InklingReasoningParser::new()),
             },
+            ReasoningParserType::Ergo => ReasoningParserWrapper {
+                parser: Box::new(
+                    BasicReasoningParser::new("<ctrl1>".into(), "<ctrl2>".into(), false, true)
+                        .with_tool_start_token("<ctrl3>")
+                        .with_single_char_marker_buffering()
+                        .with_dangling_end_recovery(),
+                ),
+            },
         }
     }
 
@@ -423,10 +439,55 @@ mod tests {
             "gemma4",
             "gemma-4",
             "inkling",
+            "ergo",
         ];
         for parser in available_parsers {
             assert!(parsers.contains(&parser));
         }
+    }
+
+    #[test]
+    fn test_ergo_prompt_opened_streaming_and_tool_handoff() {
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("ergo");
+        parser.set_in_reasoning(true);
+        let mut reasoning = String::new();
+        let mut normal = String::new();
+        for chunk in [
+            "Compute 27*43",
+            " = 1161<ct",
+            "rl2>1161",
+            "<ctrl3>{\"name\":\"calc\",\"arguments\":{}}<ctrl4>",
+        ] {
+            let res = parser.parse_reasoning_streaming_incremental(chunk, &[]);
+            reasoning.push_str(&res.reasoning_text);
+            normal.push_str(&res.normal_text);
+        }
+        let tail = parser.finish_reasoning_stream();
+        reasoning.push_str(&tail.reasoning_text);
+        normal.push_str(&tail.normal_text);
+        assert_eq!(reasoning, "Compute 27*43 = 1161");
+        assert_eq!(
+            normal,
+            "1161<ctrl3>{\"name\":\"calc\",\"arguments\":{}}<ctrl4>"
+        );
+
+        // When thinking is disabled (prompt closed `<ctrl1><ctrl2>`), output is normal text.
+        let mut off_parser = ReasoningParserType::get_reasoning_parser_from_name("ergo");
+        let off = off_parser.detect_and_parse_reasoning("1161", &[]);
+        assert_eq!(off.reasoning_text, "");
+        assert_eq!(off.normal_text, "1161");
+
+        // Direct tool call `<ctrl3>` ends reasoning even if `<ctrl2>` was omitted.
+        let mut tool_parser = ReasoningParserType::get_reasoning_parser_from_name("ergo");
+        let res = tool_parser.detect_and_parse_reasoning(
+            "<ctrl1>need tool<ctrl3>{\"name\":\"f\",\"arguments\":{}}<ctrl4>",
+            &[],
+        );
+        assert_eq!(res.reasoning_text, "need tool");
+        assert_eq!(
+            res.normal_text,
+            "<ctrl3>{\"name\":\"f\",\"arguments\":{}}<ctrl4>"
+        );
     }
 
     #[test]

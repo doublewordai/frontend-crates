@@ -77,6 +77,7 @@ pub fn get_tool_parser_map() -> &'static HashMap<&'static str, ToolCallConfig> {
         map.insert("gemma4", ToolCallConfig::gemma4());
         map.insert("gemma-4", ToolCallConfig::gemma4());
         map.insert("inkling", ToolCallConfig::inkling());
+        map.insert("ergo", ToolCallConfig::ergo());
         map.insert("default", ToolCallConfig::default());
         map.insert("nemotron_nano", ToolCallConfig::qwen3_coder()); // nemotron nano follows qwen3_coder format
         map.insert("qwen25", ToolCallConfig::qwen25()); // qwen2.5 uses the same <tool_call>...</tool_call> format as hermes but never leaks markup; EOF-recovery opt-out is keyed by name in detect_and_parse_tool_call_with_recovery_options
@@ -238,6 +239,14 @@ pub async fn detect_and_parse_tool_call_with_recovery(
         && let Some(text) = normal_text.as_deref()
         && let Some(idx) = text.find("<tool_call>")
         && !text.contains("</tool_call>")
+    {
+        return Ok((calls, Some(text[..idx].trim_end().to_string())));
+    }
+    if parser_key == "ergo"
+        && calls.is_empty()
+        && let Some(text) = normal_text.as_deref()
+        && let Some(idx) = text.find("<ctrl3>")
+        && !text.contains("<ctrl4>")
     {
         return Ok((calls, Some(text[..idx].trim_end().to_string())));
     }
@@ -493,11 +502,44 @@ mod tests {
             "gemma4",
             "gemma-4",
             "inkling",
+            "ergo",
             "qwen25",
         ];
         for parser in available_parsers {
             assert!(parsers.contains(&parser));
         }
+    }
+
+    #[tokio::test]
+    async fn ergo_parses_single_and_parallel_tool_calls() {
+        let single =
+            r#"Checking.<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>"#;
+        let (calls, normal) = detect_and_parse_tool_call(single, Some("ergo"), None)
+            .await
+            .unwrap();
+        assert_eq!(normal.as_deref(), Some("Checking."));
+        assert_eq!(calls.len(), 1);
+        let (name, args) = extract_name_and_args(calls[0].clone());
+        assert_eq!(name, "get_weather");
+        assert_eq!(args["city"], "Paris");
+
+        let parallel = r#"<ctrl3>{"name":"a","arguments":{"x":1}}<ctrl4><ctrl3>{"name":"b","arguments":{}}<ctrl4>"#;
+        let (calls, normal) = detect_and_parse_tool_call(parallel, Some("ergo"), None)
+            .await
+            .unwrap();
+        assert_eq!(normal.as_deref(), Some(""));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "a");
+        assert_eq!(calls[1].function.name, "b");
+
+        // Unterminated `<ctrl3>` drops the partial markup instead of leaking it.
+        let truncated = r#"Wait.<ctrl3>{"name":"get_weather","arg"#;
+        let (calls, normal) =
+            detect_and_parse_tool_call_with_recovery(truncated, Some("ergo"), None)
+                .await
+                .unwrap();
+        assert!(calls.is_empty());
+        assert_eq!(normal.as_deref(), Some("Wait."));
     }
 
     #[tokio::test]
