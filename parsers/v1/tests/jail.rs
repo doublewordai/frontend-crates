@@ -4867,4 +4867,110 @@ fahrenheit
             "wrong-tool JSON leaked to content: {emitted_text:?}"
         );
     }
+
+    #[tokio::test]
+    async fn test_ergo_streaming_prose_and_parallel_tool_calls() {
+        let chunks = vec![
+            test_utils::create_mock_response_chunk("Checking now. <ct".to_string(), 0),
+            test_utils::create_mock_response_chunk(
+                r#"rl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ct"#.to_string(),
+                0,
+            ),
+            test_utils::create_mock_response_chunk(
+                r#"rl4><ctrl3>{"name":"get_time","arguments":{"tz":"UTC"}}<ctrl4>"#.to_string(),
+                0,
+            ),
+            test_utils::create_final_response_chunk(0),
+        ];
+
+        let results: Vec<_> = apply_tool_calling_jail(
+            Some("ergo".to_string()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            None,
+            false,
+            stream::iter(chunks),
+        )
+        .collect()
+        .await;
+
+        let emitted_text: String = results
+            .iter()
+            .flat_map(|r| r.data.as_ref().map(|d| &d.choices).into_iter())
+            .flatten()
+            .filter_map(|c| match c.delta.content.as_ref()? {
+                ChatCompletionMessageContent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tool_calls: Vec<_> = results
+            .iter()
+            .flat_map(|r| r.data.as_ref().map(|d| &d.choices).into_iter())
+            .flatten()
+            .flat_map(|c| c.delta.tool_calls.iter().flatten())
+            .collect();
+
+        assert_eq!(emitted_text.trim(), "Checking now.");
+        assert!(!emitted_text.contains("<ctrl3>"));
+        assert!(!emitted_text.contains("<ctrl4>"));
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(
+            tool_calls[0]
+                .function
+                .as_ref()
+                .and_then(|f| f.name.as_deref()),
+            Some("get_weather")
+        );
+        assert_eq!(
+            tool_calls[1]
+                .function
+                .as_ref()
+                .and_then(|f| f.name.as_deref()),
+            Some("get_time")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ergo_streaming_truncated_tool_call_suppressed() {
+        let chunks = vec![
+            test_utils::create_mock_response_chunk("Wait. ".to_string(), 0),
+            test_utils::create_mock_response_chunk(
+                r#"<ctrl3>{"name":"get_weather","arg"#.to_string(),
+                0,
+            ),
+            test_utils::with_finish_reason(
+                test_utils::create_final_response_chunk(0),
+                FinishReason::Length,
+            ),
+        ];
+
+        let results: Vec<_> = apply_tool_calling_jail(
+            Some("ergo".to_string()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            None,
+            false,
+            stream::iter(chunks),
+        )
+        .collect()
+        .await;
+
+        let emitted_text: String = results
+            .iter()
+            .flat_map(|r| r.data.as_ref().map(|d| &d.choices).into_iter())
+            .flatten()
+            .filter_map(|c| match c.delta.content.as_ref()? {
+                ChatCompletionMessageContent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tool_calls: Vec<_> = results
+            .iter()
+            .flat_map(|r| r.data.as_ref().map(|d| &d.choices).into_iter())
+            .flatten()
+            .flat_map(|c| c.delta.tool_calls.iter().flatten())
+            .collect();
+
+        assert!(tool_calls.is_empty());
+        assert_eq!(emitted_text.trim(), "Wait.");
+        assert!(!emitted_text.contains("<ctrl3>"));
+    }
 }

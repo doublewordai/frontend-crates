@@ -589,6 +589,33 @@ impl ToolCallConfig {
         Self::hermes()
     }
 
+    /// Amazon Ergo (`Amazon-FMR/Ergo`) tool calls:
+    /// `<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>`
+    pub fn ergo() -> Self {
+        Self {
+            parser_config: ParserConfig::Json(JsonParserConfig {
+                tool_call_start_tokens: vec!["<ctrl3>".to_string()],
+                tool_call_end_tokens: vec!["<ctrl4>".to_string()],
+                allow_name_only_call: true,
+                discard_unparseable_wrapper: true,
+                ..Default::default()
+            }),
+            structural_tag_builder: Some(StructuralTagBuilder::TriggeredTags(
+                TriggeredTagsConfig {
+                    begin_template: format!(
+                        "<ctrl3>{{\"name\":\"{}\",\"arguments\":",
+                        TOOL_NAME_PLACEHOLDER
+                    ),
+                    end_template: "}<ctrl4>".to_string(),
+                    triggers: vec!["<ctrl3>".to_string()],
+                    content_style: JsonSchemaStyle::Json,
+                    tool_call_ban_tokens: vec!["<ctrl3>".to_string()],
+                    reasoning_end: Some("<ctrl2>".to_string()),
+                },
+            )),
+        }
+    }
+
     /// Default configuration for nemotron tool calls
     /// <TOOLCALL>[{"name": "get_weather", "arguments": {"location": "San Francisco, CA", "unit": "fahrenheit"}}]</TOOLCALL>
     pub fn nemotron_deci() -> Self {
