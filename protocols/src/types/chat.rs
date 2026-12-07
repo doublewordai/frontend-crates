@@ -120,11 +120,13 @@ pub use async_openai::types::chat::FunctionType;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    #[serde(alias = "off")]
     None,
     Minimal,
     Low,
     Medium,
     High,
+    #[serde(alias = "ultra")]
     Xhigh,
     Max,
 }
