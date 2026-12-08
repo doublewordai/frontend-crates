@@ -430,6 +430,12 @@ pub(crate) struct WrappedBlockSpec {
     /// differently for identical markup — the tool-only parser said `true` while the
     /// unified one inherited the trait default `false`.
     pub preserve_special_tokens: bool,
+    /// Separator the chat template writes between visible text and a block
+    /// opener (DeepSeek-V4.1 renders `{content}\n\n<｜DSML｜ calls>`). Exactly
+    /// one copy directly before a block opener belongs to the markup, so it is
+    /// dropped from text and held back at chunk boundaries until the next bytes
+    /// show whether a block follows. `None` keeps all text verbatim.
+    pub block_separator: Option<&'static str>,
 }
 
 /// The reasoning channel a unified scanner also owns.
@@ -685,6 +691,8 @@ pub(crate) struct WrappedBlockScanner<E: InvokeEmitter> {
     next_index: usize,
     invoke_boundary: Option<Box<dyn InvokeBoundary>>,
     invoke_boundary_len: usize,
+    /// `block_separator` + each block opener, for chunk-boundary holdback.
+    separated_block_starts: Vec<String>,
 }
 
 impl<E: InvokeEmitter> WrappedBlockScanner<E> {
@@ -692,7 +700,17 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
         let invoke_boundary = spec
             .invoke_boundary_factory
             .map(InvokeBoundaryFactory::create);
+        let separated_block_starts = spec
+            .block_separator
+            .map(|sep| {
+                spec.block_starts
+                    .iter()
+                    .map(|s| format!("{sep}{s}"))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
+            separated_block_starts,
             spec,
             emitter,
             reasoning: None,
@@ -961,7 +979,11 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
     fn holdback_len(&self) -> usize {
         let regular = marker_prefix_suffix_len(
             &self.buffer,
-            self.spec.holdback_markers.iter().map(String::as_str),
+            self.spec
+                .holdback_markers
+                .iter()
+                .chain(&self.separated_block_starts)
+                .map(String::as_str),
         );
         let reasoning = self
             .reasoning
@@ -1337,8 +1359,20 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
             };
 
             if start > 0 {
-                if !self.suppress_normal_text {
-                    push_run(out, Kind::Text, &self.buffer[..start]);
+                // The template's text/block separator is markup, not content:
+                // keep it with the block's raw bytes so `reset` still returns it.
+                let text_end = match (&marker, self.spec.block_separator) {
+                    (Marker::Block(_), Some(sep)) if self.buffer[..start].ends_with(sep) => {
+                        start - sep.len()
+                    }
+                    _ => start,
+                };
+                if !self.suppress_normal_text && text_end > 0 {
+                    push_run(out, Kind::Text, &self.buffer[..text_end]);
+                }
+                if text_end < start {
+                    self.uncommitted_block
+                        .push_str(&self.buffer[text_end..start]);
                 }
                 self.buffer.drain(..start);
             }
@@ -1460,6 +1494,7 @@ pub(crate) mod test_support {
                 drop_invoke_crossing_block_end: false,
                 invoke_boundary_factory: None,
                 preserve_special_tokens: true,
+                block_separator: None,
             },
             FailOnBoom,
         )
