@@ -32,6 +32,7 @@ pub(crate) fn deepseek_v41_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
         bare_recovery_latch: BareRecoveryLatch::Set,
         invoke_boundary_factory: Some(InvokeBoundaryFactory::custom(invocation_boundary)),
         preserve_special_tokens: true,
+        block_separator: Some("\n\n"),
         ..Default::default()
     };
     let scanner = WrappedBlockScanner::new(spec, DeepSeekV41).with_reasoning(ReasoningSpec {
@@ -380,6 +381,69 @@ mod tests {
         );
     }
 
+    const ECHO_CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
+    fn echo_call() -> UnifiedEvent {
+        UnifiedEvent::ToolCall {
+            name: "Bash".into(),
+            arguments: serde_json::json!({"command": "echo hi"}),
+        }
+    }
+
+    #[test]
+    fn separator_before_a_call_with_no_text_is_not_content() {
+        // The template renders `{content}\n\n<｜DSML｜ calls>`; with empty content
+        // the separator alone must not surface as a "\n\n" text item.
+        assert_every_split(
+            &format!("\n\n{ECHO_CALL}"),
+            UnifiedParserStartingState::None,
+            vec![echo_call()],
+        );
+        assert_every_split(
+            &format!("Thinking.</think>\n\n{ECHO_CALL}"),
+            UnifiedParserStartingState::Reasoning,
+            vec![
+                UnifiedEvent::Reasoning {
+                    text: "Thinking.".into(),
+                },
+                echo_call(),
+            ],
+        );
+    }
+
+    #[test]
+    fn separator_is_dropped_once_and_other_text_is_kept() {
+        assert_every_split(
+            &format!("Let me run that.\n\n{ECHO_CALL}"),
+            UnifiedParserStartingState::None,
+            vec![
+                UnifiedEvent::Text {
+                    text: "Let me run that.".into(),
+                },
+                echo_call(),
+            ],
+        );
+        // Only one separator belongs to the block; extra newlines are content.
+        assert_every_split(
+            &format!("Let me run that.\n\n\n\n{ECHO_CALL}"),
+            UnifiedParserStartingState::None,
+            vec![
+                UnifiedEvent::Text {
+                    text: "Let me run that.\n\n".into(),
+                },
+                echo_call(),
+            ],
+        );
+        // With no block following, a trailing separator is ordinary text.
+        assert_every_split(
+            "Done.\n\n",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::Text {
+                text: "Done.\n\n".into(),
+            }],
+        );
+    }
+
     #[test]
     fn reasoning_transition_and_multiple_calls() {
         let input = concat!(
@@ -397,9 +461,6 @@ mod tests {
             vec![
                 UnifiedEvent::Reasoning {
                     text: "Check the tools.\n".into(),
-                },
-                UnifiedEvent::Text {
-                    text: "\n\n".into(),
                 },
                 UnifiedEvent::ToolCall {
                     name: "weather".into(),
