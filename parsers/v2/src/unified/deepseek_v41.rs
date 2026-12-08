@@ -412,6 +412,27 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_ending_in_a_separator_streams_without_holdback() {
+        // Only top-level text drops a separator, so reasoning must not wait a
+        // chunk for one.
+        let mut parser = deepseek_v41_unified(&[]);
+        parser
+            .initialize_request(UnifiedParserInit {
+                starting_state: UnifiedParserStartingState::Reasoning,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut output = UnifiedParserOutput::default();
+        parser.parse_into("Thinking.\n\n", &mut output).unwrap();
+        assert_eq!(
+            output.assembled(),
+            vec![UnifiedEvent::Reasoning {
+                text: "Thinking.\n\n".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn separator_is_dropped_once_and_other_text_is_kept() {
         assert_every_split(
             &format!("Let me run that.\n\n{ECHO_CALL}"),

@@ -979,11 +979,7 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
     fn holdback_len(&self) -> usize {
         let regular = marker_prefix_suffix_len(
             &self.buffer,
-            self.spec
-                .holdback_markers
-                .iter()
-                .chain(&self.separated_block_starts)
-                .map(String::as_str),
+            self.spec.holdback_markers.iter().map(String::as_str),
         );
         let reasoning = self
             .reasoning
@@ -1347,7 +1343,16 @@ impl<E: InvokeEmitter> WrappedBlockScanner<E> {
             let Some((start, marker)) = next_marker else {
                 // No marker present: emit buffered text, but hold back a trailing
                 // partial marker (split across this chunk boundary) unless flushing.
-                let keep = if flush { 0 } else { self.holdback_len() };
+                // The separator holdback lives here, not in `holdback_len`: only
+                // this path drops a separator, so the reasoning drain must not wait.
+                let keep = if flush {
+                    0
+                } else {
+                    self.holdback_len().max(marker_prefix_suffix_len(
+                        &self.buffer,
+                        self.separated_block_starts.iter().map(String::as_str),
+                    ))
+                };
                 let emit_len = self.buffer.len().saturating_sub(keep);
                 if emit_len > 0 {
                     if !self.suppress_normal_text {
@@ -1480,6 +1485,12 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn failing_scanner() -> WrappedBlockScanner<FailOnBoom> {
+        failing_scanner_with_separator(None)
+    }
+
+    pub(crate) fn failing_scanner_with_separator(
+        block_separator: Option<&'static str>,
+    ) -> WrappedBlockScanner<FailOnBoom> {
         WrappedBlockScanner::new(
             WrappedBlockSpec {
                 family: "test",
@@ -1494,7 +1505,7 @@ pub(crate) mod test_support {
                 drop_invoke_crossing_block_end: false,
                 invoke_boundary_factory: None,
                 preserve_special_tokens: true,
-                block_separator: None,
+                block_separator,
             },
             FailOnBoom,
         )
@@ -1540,7 +1551,7 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::failing_scanner;
+    use super::test_support::{failing_scanner, failing_scanner_with_separator};
     use super::*;
 
     #[test]
@@ -1671,6 +1682,28 @@ mod tests {
         assert_eq!(
             scanner.reset(),
             "<tool_call>  <function=boom</function></tool_call>suffix"
+        );
+    }
+
+    /// The dropped separator belongs to the block's raw bytes, so a failed
+    /// block hands it back from `reset` while the text before it was emitted.
+    #[test]
+    fn reset_returns_a_dropped_separator_with_its_block() {
+        let mut scanner = failing_scanner_with_separator(Some("\n\n"));
+        assert_eq!(
+            scanner
+                .push_ordered("text\n\n<tool_call>  <function=boom")
+                .unwrap(),
+            vec![UnifiedParserEvent::Text("text".to_string())]
+        );
+        assert!(
+            scanner
+                .push_ordered("</function></tool_call>suffix")
+                .is_err()
+        );
+        assert_eq!(
+            scanner.reset(),
+            "\n\n<tool_call>  <function=boom</function></tool_call>suffix"
         );
     }
 
