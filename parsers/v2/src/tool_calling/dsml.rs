@@ -48,6 +48,7 @@ pub(crate) fn deepseek_v4_scanner(_tools: &[Tool]) -> WrappedBlockScanner<DsmlEm
             drop_invoke_crossing_block_end: false,
             invoke_boundary_factory: Some(InvokeBoundaryFactory::custom(dsml_invoke_boundary)),
             preserve_special_tokens: true,
+            block_separator: None,
         },
         DsmlEmitter,
     )
