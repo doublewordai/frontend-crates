@@ -9,9 +9,20 @@
 //! Keeping that distinction is required both for model parity and to prevent a
 //! literal marker in user content from becoming prompt structure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use dynamo_protocols::types::{
+    ChatCompletionMessageToolCall, ChatCompletionRequestAssistantMessage,
+    ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
+    ChatCompletionRequestDeveloperMessageContent, ChatCompletionRequestMessage,
+    ChatCompletionRequestSystemMessageContent, ChatCompletionRequestSystemMessageContentPart,
+    ChatCompletionRequestToolMessageContent, ChatCompletionRequestToolMessageContentPart,
+    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
+    ReasoningContent,
+};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -43,6 +54,31 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 const MEDIA_PAD: &str = "<|media_pad|>";
 const K3_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
 const K31_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+const TOOL_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Default)]
+struct SortedToolsCache {
+    entries: HashMap<u64, (Value, Arc<str>)>,
+}
+
+impl SortedToolsCache {
+    fn get_or_format(&mut self, raw_tools: &Value) -> Result<Arc<str>> {
+        let key = hash_json_value(raw_tools);
+        if let Some((cached_raw, cached_json)) = self.entries.get(&key)
+            && cached_raw == raw_tools
+        {
+            return Ok(Arc::clone(cached_json));
+        }
+        let sorted = deep_sort(raw_tools.clone());
+        let formatted: Arc<str> = compact_json(&sorted)?.into();
+        if self.entries.len() >= TOOL_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries
+            .insert(key, (raw_tools.clone(), Arc::clone(&formatted)));
+        Ok(formatted)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum KimiVersion {
@@ -54,6 +90,7 @@ enum KimiVersion {
 pub struct KimiK3Formatter {
     exclude_tools_when_tool_choice_none: bool,
     version: KimiVersion,
+    tools_cache: Arc<Mutex<SortedToolsCache>>,
 }
 
 impl KimiK3Formatter {
@@ -61,6 +98,7 @@ impl KimiK3Formatter {
         Self {
             exclude_tools_when_tool_choice_none,
             version: KimiVersion::K3,
+            tools_cache: Arc::new(Mutex::new(SortedToolsCache::default())),
         }
     }
 
@@ -71,7 +109,19 @@ impl KimiK3Formatter {
         }
     }
 
+    fn format_top_level_tools(&self, raw_tools: &Value) -> Result<Arc<str>> {
+        if let Ok(mut cache) = self.tools_cache.lock() {
+            return cache.get_or_format(raw_tools);
+        }
+        let sorted = deep_sort(raw_tools.clone());
+        Ok(compact_json(&sorted)?.into())
+    }
+
     fn build_segments(&self, req: &dyn OAIChatLikeRequest) -> Result<Vec<RenderedSegment>> {
+        if let Some(typed_messages) = req.typed_messages() {
+            return self.build_segments_typed(req, typed_messages);
+        }
+
         let messages = json_value(req.messages()).context("Failed to convert K3 messages")?;
         let messages = messages
             .as_array()
@@ -130,6 +180,181 @@ impl KimiK3Formatter {
             thinking,
             thinking_effort.as_str(),
         )
+    }
+
+    fn build_segments_typed(
+        &self,
+        req: &dyn OAIChatLikeRequest,
+        raw_messages: &[ChatCompletionRequestMessage],
+    ) -> Result<Vec<RenderedSegment>> {
+        let messages = normalize_tool_result_messages_zero_copy(raw_messages);
+
+        let tool_choice = req.tool_choice().map(json_value).transpose()?;
+        let (tool_choice_kind, named_tool) = resolve_tool_choice(tool_choice.as_ref())?;
+        let mut tools = req.tools().map(json_value).transpose()?;
+
+        if let Some(named_tool) = named_tool
+            && !tools
+                .as_ref()
+                .is_some_and(|tools| contains_tool(tools, named_tool))
+            && !messages
+                .iter()
+                .any(|entry| typed_message_declares_tool(entry.msg, named_tool))
+        {
+            return Err(PromptRenderError::invalid_request(format!(
+                "tool named {named_tool:?} in tool_choice is not present in tools"
+            ))
+            .into());
+        }
+        if self.exclude_tools_when_tool_choice_none && tool_choice_kind == Some("none") {
+            tools = None;
+        }
+
+        let args = req.chat_template_args();
+        let thinking = named_tool.is_none() && thinking_bool_from_args(args).unwrap_or(true);
+        let thinking_effort = resolve_thinking_effort(args);
+        let (model_name, valid_efforts) = match self.version {
+            KimiVersion::K3 => ("Kimi K3", K3_THINKING_EFFORTS),
+            KimiVersion::K31 => ("Kimi K3.1", K31_THINKING_EFFORTS),
+        };
+        if thinking && !valid_efforts.contains(&thinking_effort.as_str()) {
+            return Err(PromptRenderError::invalid_request(format!(
+                "Unsupported {model_name} thinking_effort={thinking_effort:?}; supported values are {}",
+                valid_efforts.join(", ")
+            ))
+            .into());
+        }
+
+        let response_format = req.response_format().map(json_value).transpose()?;
+
+        let (history, partial_tail) = match messages.split_last() {
+            Some((last, history)) if is_partial_typed(last.msg) => (history, Some(last.msg)),
+            _ => (messages.as_slice(), None),
+        };
+
+        validate_typed_tool_declarations(tools.as_ref(), &messages)?;
+        if history.iter().any(|entry| is_partial_typed(entry.msg)) {
+            return Err(PromptRenderError::invalid_request(
+                "Kimi K3 `partial` is only supported on the final message",
+            )
+            .into());
+        }
+
+        let mut segments = Vec::with_capacity(messages.len().saturating_mul(16).saturating_add(32));
+        let mut previous_tool_calls: Option<&[ChatCompletionMessageToolCall]> = None;
+        let mut tool_index = 0usize;
+
+        if let Some(tools_val) = tools
+            .as_ref()
+            .filter(|t| !t.as_array().is_some_and(Vec::is_empty))
+        {
+            let formatted = self.format_top_level_tools(tools_val)?;
+            render_tool_declare_str(&mut segments, &formatted, false);
+        }
+
+        if thinking {
+            internal_system_message(
+                &mut segments,
+                "thinking-effort",
+                &format!(
+                    "`thinking_effort` guides on how much to think in your thinking channel \
+                     (not including the response channel), supported values include `low`, \
+                     `medium`, `high`, and `max`.\nNow the system is invoked with \
+                     `thinking_effort={thinking_effort}`."
+                ),
+            );
+        }
+
+        for entry in history {
+            match entry.msg {
+                ChatCompletionRequestMessage::System(sys) => {
+                    if let Some(dynamic_tools) = sys.tools.as_ref().filter(|t| !t.is_empty()) {
+                        if typed_system_content_is_non_empty(&sys.content) {
+                            return Err(PromptRenderError::invalid_request(
+                                "Kimi K3 system messages carry either `content` or `tools`, not both",
+                            )
+                            .into());
+                        }
+                        let sorted = deep_sort(Value::Array(dynamic_tools.clone()));
+                        let formatted = compact_json(&sorted)?;
+                        render_tool_declare_str(&mut segments, &formatted, true);
+                    } else {
+                        open_role_message_borrowed(&mut segments, "system", sys.name.as_deref());
+                        render_typed_system_content(&mut segments, &sys.content);
+                        close_tag(&mut segments, "message");
+                        end_of_msg(&mut segments);
+                    }
+                }
+                ChatCompletionRequestMessage::Developer(dev) => {
+                    open_role_message_borrowed(&mut segments, "system", dev.name.as_deref());
+                    render_typed_developer_content(&mut segments, &dev.content);
+                    close_tag(&mut segments, "message");
+                    end_of_msg(&mut segments);
+                }
+                ChatCompletionRequestMessage::User(user) => {
+                    open_role_message_borrowed(&mut segments, "user", user.name.as_deref());
+                    render_typed_user_content(&mut segments, &user.content);
+                    close_tag(&mut segments, "message");
+                    end_of_msg(&mut segments);
+                }
+                ChatCompletionRequestMessage::Assistant(asst) => {
+                    previous_tool_calls = asst.tool_calls.as_deref();
+                    tool_index = 0;
+                    open_role_message_borrowed(&mut segments, "assistant", asst.name.as_deref());
+                    render_typed_assistant_segments(&mut segments, asst, thinking)?;
+                    close_tag(&mut segments, "message");
+                    end_of_msg(&mut segments);
+                }
+                ChatCompletionRequestMessage::Tool(tool) => {
+                    tool_index += 1;
+                    let fallback_name = previous_tool_calls
+                        .and_then(|calls| calls.get(tool_index - 1))
+                        .map(|call| call.function.name.as_str());
+                    let tool_name = entry.resolved_tool_name.or(fallback_name).context(
+                        "Kimi K3 tool messages need a tool/name or a preceding assistant tool call",
+                    )?;
+                    let idx_str = tool_index.to_string();
+                    open_tag_borrowed(
+                        &mut segments,
+                        "message",
+                        [
+                            (" role", "tool"),
+                            (" tool", tool_name),
+                            (" index", idx_str.as_str()),
+                        ],
+                    );
+                    render_typed_tool_content(&mut segments, &tool.content);
+                    close_tag(&mut segments, "message");
+                    end_of_msg(&mut segments);
+                }
+                ChatCompletionRequestMessage::Function(_) => {
+                    return Err(PromptRenderError::invalid_request(
+                        "Kimi K3 does not support message role \"function\"",
+                    )
+                    .into());
+                }
+            }
+        }
+
+        render_tool_choice_and_response_format(
+            &mut segments,
+            tool_choice_kind,
+            named_tool,
+            response_format.as_ref(),
+        )?;
+
+        if let Some(ChatCompletionRequestMessage::Assistant(partial)) = partial_tail {
+            render_typed_partial_assistant_segments(&mut segments, partial, thinking)?;
+        } else if req.should_add_generation_prompt() {
+            open_tag_borrowed(&mut segments, "message", [(" role", "assistant")]);
+            open_tag_borrowed(
+                &mut segments,
+                if thinking { "think" } else { "response" },
+                [],
+            );
+        }
+
+        Ok(segments)
     }
 }
 
@@ -1068,6 +1293,535 @@ fn build_chat_segments(
     }
 
     Ok(segments)
+}
+
+fn render_tool_choice_and_response_format(
+    segments: &mut Vec<RenderedSegment>,
+    tool_choice: Option<&str>,
+    named_tool: Option<&str>,
+    response_format: Option<&Value>,
+) -> Result<()> {
+    match tool_choice {
+        Some("required") => internal_system_message(
+            segments,
+            "tool-choice",
+            "The system is invoked with `tool_choice=required`.\n\
+             You MUST call tools in the next message.",
+        ),
+        Some("none") => internal_system_message(
+            segments,
+            "tool-choice",
+            "The system is invoked with `tool_choice=none`.\n\
+             You MUST NOT call any tools in the next message.",
+        ),
+        Some("specified") => internal_system_message(
+            segments,
+            "tool-choice",
+            &format!(
+                "The system is invoked with `tool_choice=specified`.\n\
+                 You MUST call the tool `{}` in the next message.",
+                named_tool.expect("specified tool_choice has a function name")
+            ),
+        ),
+        _ => {}
+    }
+
+    if let Some(response_format) = response_format {
+        match response_format.get("type").and_then(Value::as_str) {
+            Some("json_object") => internal_system_message(
+                segments,
+                "response-format",
+                "The system is invoked with `response_format=json_object`.\n\
+                 Your response must be raw JSON data without markdown code blocks \
+                 (```json) or any additional formatting.",
+            ),
+            Some("json_schema") => {
+                let schema = response_schema(response_format)
+                    .map(deep_sort)
+                    .unwrap_or(Value::Null);
+                internal_system_message(
+                    segments,
+                    "response-format",
+                    &format!(
+                        "The system is invoked with `response_format=json_schema`.\n\
+                         Your response must be raw JSON data without markdown code blocks \
+                         (```json) or any additional formatting.\n\
+                         The JSON data must match the following schema:\n\
+                         ```json\n{}\n```",
+                        compact_json(&schema)?
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct NormalizedEntry<'a> {
+    msg: &'a ChatCompletionRequestMessage,
+    resolved_tool_name: Option<&'a str>,
+}
+
+fn normalize_tool_result_messages_zero_copy<'a>(
+    messages: &'a [ChatCompletionRequestMessage],
+) -> Vec<NormalizedEntry<'a>> {
+    let mut output = Vec::with_capacity(messages.len());
+    let mut current_index: HashMap<&'a str, (usize, &'a str)> = HashMap::new();
+    let mut position = 0;
+
+    while position < messages.len() {
+        let message = &messages[position];
+        match message {
+            ChatCompletionRequestMessage::Assistant(asst) => {
+                current_index.clear();
+                if let Some(calls) = asst.tool_calls.as_deref() {
+                    for (idx, call) in calls.iter().enumerate() {
+                        current_index
+                            .entry(call.id.as_str())
+                            .or_insert((idx + 1, call.function.name.as_str()));
+                    }
+                }
+                output.push(NormalizedEntry {
+                    msg: message,
+                    resolved_tool_name: None,
+                });
+                position += 1;
+            }
+            ChatCompletionRequestMessage::Tool(_) => {
+                let mut run: Vec<(
+                    Option<usize>,
+                    usize,
+                    &'a ChatCompletionRequestMessage,
+                    Option<&'a str>,
+                )> = Vec::new();
+                let mut unresolved = false;
+                let mut offset = 0;
+                while position < messages.len() {
+                    let ChatCompletionRequestMessage::Tool(tool_msg) = &messages[position] else {
+                        break;
+                    };
+                    if let Some(&(tool_position, name)) =
+                        current_index.get(tool_msg.tool_call_id.as_str())
+                    {
+                        run.push((Some(tool_position), offset, &messages[position], Some(name)));
+                    } else {
+                        unresolved = true;
+                        run.push((None, offset, &messages[position], None));
+                    }
+                    offset += 1;
+                    position += 1;
+                }
+
+                if unresolved {
+                    output.extend(run.into_iter().map(|(_, _, msg, _)| NormalizedEntry {
+                        msg,
+                        resolved_tool_name: None,
+                    }));
+                } else {
+                    run.sort_by_key(|(tool_position, offset, _, _)| (*tool_position, *offset));
+                    output.extend(run.into_iter().map(|(_, _, msg, name)| NormalizedEntry {
+                        msg,
+                        resolved_tool_name: name,
+                    }));
+                }
+            }
+            _ => {
+                output.push(NormalizedEntry {
+                    msg: message,
+                    resolved_tool_name: None,
+                });
+                position += 1;
+            }
+        }
+    }
+    output
+}
+
+fn typed_message_declares_tool(message: &ChatCompletionRequestMessage, name: &str) -> bool {
+    match message {
+        ChatCompletionRequestMessage::System(sys) => sys.tools.as_ref().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|function| function.get("name"))
+                    .or_else(|| tool.get("name"))
+                    .and_then(Value::as_str)
+                    == Some(name)
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn is_partial_typed(message: &ChatCompletionRequestMessage) -> bool {
+    matches!(
+        message,
+        ChatCompletionRequestMessage::Assistant(asst) if asst.partial == Some(true)
+    )
+}
+
+fn typed_system_content_is_non_empty(content: &ChatCompletionRequestSystemMessageContent) -> bool {
+    match content {
+        ChatCompletionRequestSystemMessageContent::Text(s) => !s.is_empty(),
+        ChatCompletionRequestSystemMessageContent::Array(parts) => !parts.is_empty(),
+    }
+}
+
+fn validate_typed_tool_declarations(
+    top_level: Option<&Value>,
+    messages: &[NormalizedEntry<'_>],
+) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for tool in top_level.and_then(Value::as_array).into_iter().flatten() {
+        let name = dynamic_tool_entry_name(tool)?;
+        if !seen.insert(name) {
+            return Err(PromptRenderError::invalid_request(format!(
+                "tool {name:?} is declared more than once in `tools`"
+            ))
+            .into());
+        }
+    }
+    for entry in messages {
+        if let ChatCompletionRequestMessage::System(sys) = entry.msg
+            && let Some(tools) = sys.tools.as_ref().filter(|t| !t.is_empty())
+        {
+            for tool in tools {
+                let name = dynamic_tool_entry_name(tool)?;
+                if !seen.insert(name) {
+                    return Err(PromptRenderError::invalid_request(format!(
+                        "tool {name:?} is declared more than once across `tools` and dynamic message tools"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_escaped_attr_value(segments: &mut Vec<RenderedSegment>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    if !value.contains('&') && !value.contains('"') {
+        text(segments, value);
+    } else {
+        text(segments, value.replace('&', "&amp;").replace('"', "&quot;"));
+    }
+}
+
+fn open_tag_borrowed<'a>(
+    segments: &mut Vec<RenderedSegment>,
+    tag: &str,
+    attrs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    control(segments, OPEN_TOKEN);
+    text(segments, tag);
+    for (spaced_key, value) in attrs {
+        text(segments, spaced_key);
+        text(segments, "=\"");
+        push_escaped_attr_value(segments, value);
+        text(segments, "\"");
+    }
+    control(segments, SEP_TOKEN);
+}
+
+fn open_role_message_borrowed(
+    segments: &mut Vec<RenderedSegment>,
+    role: &str,
+    name: Option<&str>,
+) {
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => open_tag_borrowed(segments, "message", [(" role", role), (" name", name)]),
+        None => open_tag_borrowed(segments, "message", [(" role", role)]),
+    }
+}
+
+fn render_tool_declare_str(segments: &mut Vec<RenderedSegment>, tools_json: &str, dynamic: bool) {
+    let body = if dynamic {
+        format!(
+            "## New Tools Available\n\
+             The system dynamically extends the toolset via lazy-loading.\n\
+             You have access to all existing and extended tools.\n\
+             Here are the specs for the extended tools.\n\n\
+             ```json\n{tools_json}\n```"
+        )
+    } else {
+        format!(
+            "# Tools\n\
+             Here are the available tools, described in JSONSchema.\n\n\
+             ```json\n{tools_json}\n```"
+        )
+    };
+    open_tag_borrowed(
+        segments,
+        "message",
+        [(" role", "system"), (" type", "tool-declare")],
+    );
+    text(segments, body);
+    close_tag(segments, "message");
+    end_of_msg(segments);
+}
+
+fn render_typed_system_content(
+    segments: &mut Vec<RenderedSegment>,
+    content: &ChatCompletionRequestSystemMessageContent,
+) {
+    match content {
+        ChatCompletionRequestSystemMessageContent::Text(s) => text(segments, s.as_str()),
+        ChatCompletionRequestSystemMessageContent::Array(parts) => {
+            for part in parts {
+                match part {
+                    ChatCompletionRequestSystemMessageContentPart::Text(t) => {
+                        text(segments, t.text.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_typed_developer_content(
+    segments: &mut Vec<RenderedSegment>,
+    content: &ChatCompletionRequestDeveloperMessageContent,
+) {
+    match content {
+        ChatCompletionRequestDeveloperMessageContent::Text(s) => text(segments, s.as_str()),
+        ChatCompletionRequestDeveloperMessageContent::Array(parts) => {
+            for part in parts {
+                if let Ok(Value::Object(map)) = serde_json::to_value(part)
+                    && let Some(t) = map.get("text").and_then(Value::as_str)
+                {
+                    text(segments, t);
+                }
+            }
+        }
+    }
+}
+
+fn render_typed_user_content(
+    segments: &mut Vec<RenderedSegment>,
+    content: &ChatCompletionRequestUserMessageContent,
+) {
+    match content {
+        ChatCompletionRequestUserMessageContent::Text(s) => text(segments, s.as_str()),
+        ChatCompletionRequestUserMessageContent::Array(parts) => {
+            for part in parts {
+                match part {
+                    ChatCompletionRequestUserMessageContentPart::ImageUrl(_) => {
+                        control(segments, MEDIA_PAD);
+                    }
+                    ChatCompletionRequestUserMessageContentPart::Text(t) => {
+                        text(segments, t.text.as_str());
+                    }
+                    ChatCompletionRequestUserMessageContentPart::VideoUrl(_)
+                    | ChatCompletionRequestUserMessageContentPart::AudioUrl(_)
+                    | ChatCompletionRequestUserMessageContentPart::InputAudio(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn render_typed_assistant_content(
+    segments: &mut Vec<RenderedSegment>,
+    content: Option<&ChatCompletionRequestAssistantMessageContent>,
+) {
+    let Some(content) = content else {
+        return;
+    };
+    match content {
+        ChatCompletionRequestAssistantMessageContent::Text(s) => text(segments, s.as_str()),
+        ChatCompletionRequestAssistantMessageContent::Array(parts) => {
+            for part in parts {
+                match part {
+                    ChatCompletionRequestAssistantMessageContentPart::Text(t) => {
+                        text(segments, t.text.as_str());
+                    }
+                    ChatCompletionRequestAssistantMessageContentPart::Refusal(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn render_typed_tool_content(
+    segments: &mut Vec<RenderedSegment>,
+    content: &ChatCompletionRequestToolMessageContent,
+) {
+    match content {
+        ChatCompletionRequestToolMessageContent::Text(s) => text(segments, s.as_str()),
+        ChatCompletionRequestToolMessageContent::Array(parts) => {
+            for part in parts {
+                match part {
+                    ChatCompletionRequestToolMessageContentPart::ImageUrl(_) => {
+                        control(segments, MEDIA_PAD);
+                    }
+                    ChatCompletionRequestToolMessageContentPart::Text(t) => {
+                        text(segments, t.text.as_str());
+                    }
+                    ChatCompletionRequestToolMessageContentPart::VideoUrl(_)
+                    | ChatCompletionRequestToolMessageContentPart::AudioUrl(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn render_typed_think_channel(
+    segments: &mut Vec<RenderedSegment>,
+    reasoning_content: Option<&ReasoningContent>,
+    thinking: bool,
+) {
+    if !thinking {
+        return;
+    }
+    open_tag_borrowed(segments, "think", []);
+    if let Some(rc) = reasoning_content {
+        match rc {
+            ReasoningContent::Text(s) => {
+                if !s.is_empty() && !s.trim().is_empty() {
+                    text(segments, s.as_str());
+                }
+            }
+            ReasoningContent::Segments(segs) => {
+                if !segs.is_empty() {
+                    let joined = segs
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !joined.trim().is_empty() {
+                        text(segments, joined);
+                    }
+                }
+            }
+        }
+    }
+    close_tag(segments, "think");
+}
+
+fn render_typed_partial_assistant_segments(
+    segments: &mut Vec<RenderedSegment>,
+    asst: &ChatCompletionRequestAssistantMessage,
+    thinking: bool,
+) -> Result<()> {
+    if asst
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err(PromptRenderError::invalid_request(
+            "Kimi K3 partial assistant messages cannot carry tool_calls",
+        )
+        .into());
+    }
+    open_role_message_borrowed(segments, "assistant", asst.name.as_deref());
+    render_typed_think_channel(segments, asst.reasoning_content.as_ref(), thinking);
+    open_tag_borrowed(segments, "response", []);
+    render_typed_assistant_content(segments, asst.content.as_ref());
+    Ok(())
+}
+
+fn render_typed_assistant_segments(
+    segments: &mut Vec<RenderedSegment>,
+    asst: &ChatCompletionRequestAssistantMessage,
+    thinking: bool,
+) -> Result<()> {
+    render_typed_think_channel(segments, asst.reasoning_content.as_ref(), thinking);
+
+    open_tag_borrowed(segments, "response", []);
+    render_typed_assistant_content(segments, asst.content.as_ref());
+    close_tag(segments, "response");
+
+    let Some(tool_calls) = asst.tool_calls.as_deref() else {
+        return Ok(());
+    };
+    if tool_calls.is_empty() {
+        return Ok(());
+    }
+
+    open_tag_borrowed(segments, "tools", []);
+    for (position, tool_call) in tool_calls.iter().enumerate() {
+        let idx_str = (position + 1).to_string();
+        open_tag_borrowed(
+            segments,
+            "call",
+            [
+                (" tool", tool_call.function.name.as_str()),
+                (" index", idx_str.as_str()),
+            ],
+        );
+
+        match normalize_arguments_str(&tool_call.function.arguments)? {
+            NormalizedArgumentsRef::JsonBlock(raw) => {
+                open_tag_borrowed(segments, "json", [(" type", "object")]);
+                text(segments, raw);
+                close_tag(segments, "json");
+            }
+            NormalizedArgumentsRef::Object(arguments) => {
+                for (key, value) in arguments {
+                    open_tag_borrowed(
+                        segments,
+                        "argument",
+                        [(" key", key.as_str()), (" type", xtml_type(&value))],
+                    );
+                    text(segments, xtml_value(&value)?);
+                    close_tag(segments, "argument");
+                }
+            }
+        }
+        close_tag(segments, "call");
+    }
+    close_tag(segments, "tools");
+    Ok(())
+}
+
+enum NormalizedArgumentsRef<'a> {
+    Object(Map<String, Value>),
+    JsonBlock(&'a str),
+}
+
+fn normalize_arguments_str(arguments: &str) -> Result<NormalizedArgumentsRef<'_>> {
+    if arguments.trim().is_empty() {
+        return Ok(NormalizedArgumentsRef::Object(Map::new()));
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => Ok(NormalizedArgumentsRef::Object(map)),
+        Ok(_) => bail!("Kimi K3 tool call arguments must be a JSON object"),
+        Err(_) => Ok(NormalizedArgumentsRef::JsonBlock(arguments)),
+    }
+}
+
+fn hash_json_value(value: &Value) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_json_recursive(value, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_json_recursive<H: Hasher>(value: &Value, state: &mut H) {
+    std::mem::discriminant(value).hash(state);
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(state),
+        Value::Number(n) => n.to_string().hash(state),
+        Value::String(s) => s.hash(state),
+        Value::Array(arr) => {
+            arr.len().hash(state);
+            for item in arr {
+                hash_json_recursive(item, state);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(state);
+            for (k, v) in map {
+                k.hash(state);
+                hash_json_recursive(v, state);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2240,5 +2994,122 @@ mod tests {
             "{\"a\": 1, \"b\": [true, false]}",
             "<|close|>argument<|sep|>"
         )));
+    }
+
+    struct TypedRequest {
+        inner: Request,
+        typed: Option<Vec<ChatCompletionRequestMessage>>,
+    }
+
+    impl OAIChatLikeRequest for TypedRequest {
+        fn model(&self) -> String {
+            self.inner.model()
+        }
+        fn messages(&self) -> MiniValue {
+            self.inner.messages()
+        }
+        fn typed_messages(&self) -> Option<&[ChatCompletionRequestMessage]> {
+            self.typed.as_deref()
+        }
+        fn tools(&self) -> Option<MiniValue> {
+            self.inner.tools()
+        }
+        fn tool_choice(&self) -> Option<MiniValue> {
+            self.inner.tool_choice()
+        }
+        fn response_format(&self) -> Option<MiniValue> {
+            self.inner.response_format()
+        }
+        fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
+            self.inner.chat_template_args()
+        }
+        fn should_add_generation_prompt(&self) -> bool {
+            self.inner.should_add_generation_prompt()
+        }
+    }
+
+    #[test]
+    fn typed_messages_fast_path_matches_value_path_segment_for_segment() {
+        let messages_json = json!([
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "developer", "content": "Follow repo conventions."},
+            {
+                "role": "user",
+                "name": "alice&\"bob\"",
+                "content": [
+                    {"type": "text", "text": "Inspect this image:"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]
+            },
+            {
+                "role": "assistant",
+                "reasoning_content": "Need both tools.",
+                "content": "Checking now.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"foo.rs\",\"lines\":[1,20]}"}
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"query\":\"kimi\",\"raw\":true}"}
+                    }
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "match at line 10"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "fn main() {}"},
+            {"role": "user", "content": "Summarize."}
+        ]);
+        let typed_msgs: Vec<ChatCompletionRequestMessage> =
+            serde_json::from_value(messages_json.clone()).unwrap();
+
+        let tools_json = json!([
+            {
+                "type": "function",
+                "function": {
+                    "parameters": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "integer"}}},
+                    "name": "read_file",
+                    "description": "Read a file"
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "description": "Search code",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+                }
+            }
+        ]);
+
+        let make_req = |typed: Option<Vec<ChatCompletionRequestMessage>>| {
+            let mut inner = Request::new(messages_json.clone());
+            inner.tools = Some(tools_json.clone());
+            inner.tool_choice = Some(json!("auto"));
+            inner.response_format = Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "summary",
+                    "schema": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "number"}}}
+                }
+            }));
+            inner
+                .args
+                .insert("thinking_effort".to_string(), Value::String("medium".to_string()));
+            TypedRequest { inner, typed }
+        };
+
+        let formatter = KimiK3Formatter::new_k31(true);
+        let value_rendered = formatter.render_prompt(&make_req(None)).unwrap();
+        let typed_rendered_1 = formatter
+            .render_prompt(&make_req(Some(typed_msgs.clone())))
+            .unwrap();
+        // Second call exercises SortedToolsCache hit.
+        let typed_rendered_2 = formatter.render_prompt(&make_req(Some(typed_msgs))).unwrap();
+
+        assert_eq!(typed_rendered_1.segments, value_rendered.segments);
+        assert_eq!(typed_rendered_2.segments, value_rendered.segments);
     }
 }
