@@ -54,7 +54,10 @@ family_registry! {
     ),
     "muse_glimmer" => (MuseGlimmerToolStreamParser::create, None),
     "minimax_m2"   => (MiniMaxM2ToolStreamParser::create, None),
-    "minimax_m3"   => (MiniMaxM3ToolStreamParser::create, None),
+    "minimax_m3"   => (
+        MiniMaxM3ToolStreamParser::create,
+        Some(&crate::structural_tag::builders::MINIMAX_M3)
+    ),
     "gemma4"       => (Gemma4ToolStreamParser::create, None),
     "glm47"        => (
         Glm47ToolStreamParser::create,
@@ -112,6 +115,7 @@ mod tests {
         assert!(structural_tag_builder_for_family("qwen3_coder").is_some());
         assert!(structural_tag_builder_for_family("deepseek_v4").is_some());
         assert!(structural_tag_builder_for_family("glm47").is_some());
+        assert!(structural_tag_builder_for_family("minimax_m3").is_some());
         assert!(structural_tag_builder_for_family("gemma4").is_none());
         assert!(structural_tag_builder_for_family("unknown").is_none());
     }
@@ -129,6 +133,7 @@ mod tests {
             ("qwen3_coder", "<tool_call>\n<function="),
             ("deepseek_v4", "<｜DSML｜tool_calls>"),
             ("glm47", "<tool_call>"),
+            ("minimax_m3", "]<]minimax[>[<tool_call>"),
         ] {
             let builder = structural_tag_builder_for_family(family)
                 .unwrap_or_else(|| panic!("{family} should have a structural tag builder"));

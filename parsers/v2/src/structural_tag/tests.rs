@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::Tool;
 
-use super::builders::{DEEPSEEK_DSML, GLM47, QWEN3_CODER};
+use super::builders::{DEEPSEEK_DSML, GLM47, MINIMAX_M3, QWEN3_CODER};
 use super::test_support::{build, build_context, tools};
 use super::{
     ReasoningBoundary, StructuralTagContext, StructuralTagOptions, StructuralTagSchemaMode,
@@ -61,11 +61,12 @@ fn post_reasoning_format<'a>(
 #[test]
 fn common_builder_closes_prompt_opened_reasoning_before_tool_output() {
     let tools = tools();
-    for (family, builder, tool_call_exclude, required_prefix, reasoning_suffix) in [
+    for (family, builder, tool_call_exclude, reasoning_end, required_prefix, reasoning_suffix) in [
         (
             "qwen3_coder",
             &QWEN3_CODER,
             "<tool_call>",
+            "</think>",
             None,
             Some("\n\n"),
         ),
@@ -73,10 +74,19 @@ fn common_builder_closes_prompt_opened_reasoning_before_tool_output() {
             "deepseek_v4",
             &DEEPSEEK_DSML,
             "<｜DSML｜tool_calls>",
+            "</think>",
             Some("\n\n"),
             None,
         ),
-        ("glm47", &GLM47, "<tool_call>", None, None),
+        ("glm47", &GLM47, "<tool_call>", "</think>", None, None),
+        (
+            "minimax_m3",
+            &MINIMAX_M3,
+            "]<]minimax[>[<tool_call>",
+            "</mm:think>",
+            None,
+            None,
+        ),
     ] {
         for tool_choice in [
             StructuralTagToolChoice::Required,
@@ -106,7 +116,7 @@ fn common_builder_closes_prompt_opened_reasoning_before_tool_output() {
                 "{family} reasoning must exclude {tool_call_exclude}"
             );
             assert_eq!(
-                actual["format"]["elements"][0]["end"], "</think>",
+                actual["format"]["elements"][0]["end"], reasoning_end,
                 "{family}"
             );
             let output = post_reasoning_format(&actual["format"], family, reasoning_suffix);
@@ -131,10 +141,29 @@ fn common_builder_closes_prompt_opened_reasoning_before_tool_output() {
 #[test]
 fn auto_closes_prompt_opened_reasoning_before_triggered_dispatch() {
     let tools = tools();
-    for (family, builder, tool_call_exclude, reasoning_suffix) in [
-        ("qwen3_coder", &QWEN3_CODER, "<tool_call>", Some("\n\n")),
-        ("deepseek_v4", &DEEPSEEK_DSML, "<｜DSML｜tool_calls>", None),
-        ("glm47", &GLM47, "<tool_call>", None),
+    for (family, builder, tool_call_exclude, reasoning_end, reasoning_suffix) in [
+        (
+            "qwen3_coder",
+            &QWEN3_CODER,
+            "<tool_call>",
+            "</think>",
+            Some("\n\n"),
+        ),
+        (
+            "deepseek_v4",
+            &DEEPSEEK_DSML,
+            "<｜DSML｜tool_calls>",
+            "</think>",
+            None,
+        ),
+        ("glm47", &GLM47, "<tool_call>", "</think>", None),
+        (
+            "minimax_m3",
+            &MINIMAX_M3,
+            "]<]minimax[>[<tool_call>",
+            "</mm:think>",
+            None,
+        ),
     ] {
         let actual = build(
             builder,
@@ -146,7 +175,7 @@ fn auto_closes_prompt_opened_reasoning_before_triggered_dispatch() {
         );
 
         assert_eq!(actual["format"]["type"], "sequence", "{family}");
-        assert_eq!(actual["format"]["elements"][0]["end"], "</think>");
+        assert_eq!(actual["format"]["elements"][0]["end"], reasoning_end);
         assert!(
             actual["format"]["elements"][0]["content"]["excludes"]
                 .as_array()
@@ -176,6 +205,7 @@ fn auto_with_structured_output_offers_tool_calls_only_or_schema_constrained_resp
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
         ("glm47", &GLM47),
+        ("minimax_m3", &MINIMAX_M3),
     ] {
         let actual = build_with_structured_output(
             builder,
@@ -212,6 +242,7 @@ fn auto_with_structured_output_honors_single_call_limit() {
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
         ("glm47", &GLM47),
+        ("minimax_m3", &MINIMAX_M3),
     ] {
         let actual = build_with_structured_output(
             builder,
@@ -232,10 +263,11 @@ fn auto_with_structured_output_closes_prompt_opened_reasoning_before_choice() {
     let tools = tools();
     let schema = serde_json::json!({"type": "object"});
 
-    for (family, builder, reasoning_suffix) in [
-        ("qwen3_coder", &QWEN3_CODER, Some("\n\n")),
-        ("deepseek_v4", &DEEPSEEK_DSML, None),
-        ("glm47", &GLM47, None),
+    for (family, builder, reasoning_end, reasoning_suffix) in [
+        ("qwen3_coder", &QWEN3_CODER, "</think>", Some("\n\n")),
+        ("deepseek_v4", &DEEPSEEK_DSML, "</think>", None),
+        ("glm47", &GLM47, "</think>", None),
+        ("minimax_m3", &MINIMAX_M3, "</mm:think>", None),
     ] {
         let actual = build_with_structured_output(
             builder,
@@ -247,7 +279,7 @@ fn auto_with_structured_output_closes_prompt_opened_reasoning_before_choice() {
         );
 
         assert_eq!(actual["format"]["type"], "sequence", "{family}");
-        assert_eq!(actual["format"]["elements"][0]["end"], "</think>");
+        assert_eq!(actual["format"]["elements"][0]["end"], reasoning_end);
         assert_eq!(
             post_reasoning_format(&actual["format"], family, reasoning_suffix)["type"],
             "or"
@@ -262,6 +294,7 @@ fn external_reasoning_boundary_builds_only_the_post_reasoning_suffix() {
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
         ("glm47", &GLM47),
+        ("minimax_m3", &MINIMAX_M3),
     ] {
         let actual = builder
             .build_with_options(
@@ -334,6 +367,7 @@ fn required_and_named_choices_do_not_offer_final_response_branch() {
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
         ("glm47", &GLM47),
+        ("minimax_m3", &MINIMAX_M3),
     ] {
         for tool_choice in [
             StructuralTagToolChoice::Required,
@@ -353,6 +387,7 @@ fn auto_with_empty_tools_needs_no_structural_tag() {
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
         ("glm47", &GLM47),
+        ("minimax_m3", &MINIMAX_M3),
     ] {
         let result = builder
             .build(&StructuralTagContext {
