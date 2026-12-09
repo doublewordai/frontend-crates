@@ -51,7 +51,7 @@ pub fn find_tool_call_end_position_json(
     config: &JsonParserConfig,
 ) -> usize {
     match parser {
-        "hermes" | "nemotron_deci" | "qwen25" => {
+        "hermes" | "nemotron_deci" | "qwen25" | "ergo" => {
             let start_token = config.tool_call_start_tokens.first().map(|s| s.as_str());
             if let Some(end_token) = config.tool_call_end_tokens.first() {
                 let Some(first_end) = chunk.find(end_token.as_str()) else {
@@ -216,6 +216,43 @@ mod tests {
             &two_calls[..pos]
         );
         assert_eq!(&two_calls[pos..], "trailing");
+    }
+
+    // Ergo uses <ctrl3>{...}<ctrl4> framing (same start/end block model as hermes/qwen25).
+    // Under DSpark speculative decoding, a single multi-token chunk routinely spans
+    // call 1's `<ctrl4>` and call 2's `<ctrl3>{"name":"...`. Stopping after the last
+    // complete `<ctrl4>` ensures the unclosed call 2 prefix is re-jailed as trailing
+    // content rather than discarded and leaked into delta.content.
+    #[test] // TOOLCALLING.stream.2: ergo parallel-call end-position
+    fn test_find_tool_call_end_position_parallel_calls_ergo() {
+        let config = JsonParserConfig {
+            tool_call_start_tokens: vec!["<ctrl3>".to_string()],
+            tool_call_end_tokens: vec!["<ctrl4>".to_string()],
+            ..Default::default()
+        };
+
+        let two_complete = concat!(
+            "<ctrl3>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}<ctrl4>",
+            "<ctrl3>{\"name\":\"list_dir\",\"arguments\":{\"dir\":\"src\"}}<ctrl4>",
+            "trailing"
+        );
+        let pos = find_tool_call_end_position_json(two_complete, "ergo", &config);
+        assert!(two_complete[..pos].ends_with("<ctrl4>"));
+        assert_eq!(&two_complete[pos..], "trailing");
+
+        // Complete call 1 followed by an incomplete call 2 in the same chunk (DSpark).
+        let call1_plus_partial_call2 = concat!(
+            "<ctrl3>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}<ctrl4>",
+            "<ctrl3>{\"name\":\"list"
+        );
+        let pos_inc = find_tool_call_end_position_json(call1_plus_partial_call2, "ergo", &config);
+        let first_end =
+            "<ctrl3>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}<ctrl4>".len();
+        assert_eq!(pos_inc, first_end);
+        assert_eq!(
+            &call1_plus_partial_call2[pos_inc..],
+            "<ctrl3>{\"name\":\"list"
+        );
     }
 
     // Bare DeepSeek inner calls (no outer <｜tool▁calls▁begin｜> wrapper) arriving
