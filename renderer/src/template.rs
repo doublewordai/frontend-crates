@@ -102,6 +102,22 @@ fn is_kimi_k3(model_type_lower: &Option<String>, display_name_lower: &str) -> bo
     }
 }
 
+pub fn qwen4_formatter_for(
+    model_type_lower: &Option<String>,
+    exclude_tools_when_tool_choice_none: bool,
+) -> Option<PromptFormatter> {
+    if model_type_lower.as_deref() != Some("qwen4_moe") {
+        return None;
+    }
+    tracing::info!(
+        model_type = ?model_type_lower,
+        "Detected Qwen4 model, using native Rust formatter",
+    );
+    Some(PromptFormatter::OAI(Arc::new(
+        super::qwen4::Qwen4Formatter::new(exclude_tools_when_tool_choice_none),
+    )))
+}
+
 /// Select a native formatter for model families that do not ship a usable HF
 /// `chat_template`.
 ///
@@ -123,7 +139,8 @@ pub fn native_formatter_for(
         )));
     }
 
-    deepseek_formatter_for(model_type_lower, display_name_lower)
+    qwen4_formatter_for(model_type_lower, false)
+        .or_else(|| deepseek_formatter_for(model_type_lower, display_name_lower))
 }
 
 impl PromptFormatter {

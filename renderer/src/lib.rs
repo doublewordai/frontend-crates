@@ -37,11 +37,13 @@ pub use dynamo_tokenizers;
 pub mod deepseek;
 pub mod inkling;
 pub mod kimi_k3;
+mod python;
+pub mod qwen4;
 mod template;
 
 pub use template::{
     ChatTemplate, ChatTemplateValue, ContextMixins, deepseek_formatter_for, kimi_k3_formatter_for,
-    may_be_fix_tool_schema, native_formatter_for,
+    may_be_fix_tool_schema, native_formatter_for, qwen4_formatter_for,
 };
 
 /// Selects which context-mixin behaviors a template renders with.
@@ -113,6 +115,25 @@ impl RenderedSegment {
     }
 }
 
+/// The continuation point established by a prompt renderer.
+///
+/// This describes emitted structure, not the request's thinking preference.
+/// Consumers should resolve it once for parser and constraint initialization.
+/// It does not specify who owns the reasoning boundary or a parser's policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GenerationState {
+    /// No claim about the continuation point, including arbitrary templates.
+    #[default]
+    Unknown,
+    /// An assistant prefix is open but no content channel has been selected.
+    Unopened,
+    /// Generation continues inside reasoning.
+    Reasoning,
+    /// Generation continues inside the response channel.
+    Response,
+}
+
 /// A rendered prompt plus its optional tokenization boundaries.
 ///
 /// The prompt owns its segment text while `dynamo-tokenizers` borrows that text
@@ -122,6 +143,7 @@ impl RenderedSegment {
 pub struct RenderedPrompt {
     text: String,
     segments: Option<Vec<RenderedSegment>>,
+    generation_state: GenerationState,
 }
 
 impl RenderedPrompt {
@@ -129,6 +151,7 @@ impl RenderedPrompt {
         Self {
             text,
             segments: None,
+            generation_state: GenerationState::Unknown,
         }
     }
 
@@ -140,7 +163,17 @@ impl RenderedPrompt {
         Self {
             text,
             segments: Some(segments),
+            generation_state: GenerationState::Unknown,
         }
+    }
+
+    pub fn with_generation_state(mut self, state: GenerationState) -> Self {
+        self.generation_state = state;
+        self
+    }
+
+    pub fn generation_state(&self) -> GenerationState {
+        self.generation_state
     }
 
     pub fn as_str(&self) -> &str {
@@ -206,6 +239,11 @@ pub trait OAIChatLikeRequest {
     fn tools(&self) -> Option<Value> {
         None
     }
+    /// Original tool declarations before the template schema defaults are filled in.
+    fn raw_tools(&self) -> Option<Value> {
+        None
+    }
+
     fn tool_choice(&self) -> Option<Value> {
         None
     }
@@ -248,6 +286,11 @@ pub trait OAIChatLikeRequest {
 pub trait OAIPromptFormatter: Send + Sync + 'static {
     fn supports_add_generation_prompt(&self) -> bool;
     fn render(&self, req: &dyn OAIChatLikeRequest) -> Result<String>;
+
+    /// Message order for collecting media when the formatter reorders tool results.
+    fn media_message_order(&self, _req: &dyn OAIChatLikeRequest) -> Option<Vec<usize>> {
+        None
+    }
 
     fn render_prompt(&self, req: &dyn OAIChatLikeRequest) -> Result<RenderedPrompt> {
         self.render(req).map(RenderedPrompt::text)

@@ -44,6 +44,7 @@ fn get_reasoning_parser_map() -> &'static HashMap<&'static str, ReasoningParserT
         map.insert("basic", ReasoningParserType::Basic);
         map.insert("gpt_oss", ReasoningParserType::GptOss);
         map.insert("qwen3", ReasoningParserType::Qwen);
+        map.insert("qwen4", ReasoningParserType::Qwen);
         // DeepSeek-V4 uses the same `<think>` / `</think>` delimiters as Qwen
         // (confirmed against deepseek-ai/DeepSeek-V4-Pro's encoding_dsv4.py)
         // so it delegates to the same `BasicReasoningParser` config today. We
@@ -417,6 +418,7 @@ mod tests {
             "basic",
             "gpt_oss",
             "qwen3",
+            "qwen4",
             "deepseek_v4",
             "deepseek-v4",
             "deepseekv4",
