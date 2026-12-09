@@ -3963,4 +3963,71 @@ mod tests {
             "terminal chunks must follow the early empty response and precede the final usage response"
         );
     }
+
+    #[tokio::test]
+    async fn ergo_parallel_tool_calls_split_across_speculative_chunks_do_not_leak() {
+        let cases = [
+            (
+                "call1_end_and_call2_prefix_in_same_chunk",
+                vec![
+                    text_chunk(
+                        "<ctrl3>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}<ctrl4><ctrl3>{\"name\":\"list",
+                    ),
+                    text_chunk("_dir\",\"arguments\":{\"dir\":\"src\"}}<ctrl4>"),
+                ],
+            ),
+            (
+                "call1_end_and_partial_ctrl3_marker_in_same_chunk",
+                vec![
+                    text_chunk(
+                        "<ctrl3>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}<ctrl4><ct",
+                    ),
+                    text_chunk(
+                        "rl3>{\"name\":\"list_dir\",\"arguments\":{\"dir\":\"src\"}}<ctrl4>",
+                    ),
+                ],
+            ),
+        ];
+
+        for (label, chunks) in cases {
+            let jail = JailedStream::builder()
+                .tool_call_parser("ergo")
+                .jail_start_sequence("<ctrl3>")
+                .jail_end_sequence("<ctrl4>")
+                .build();
+            let responses: Vec<_> = jail
+                .apply_with_finish_reason(Box::pin(stream::iter(chunks)))
+                .collect()
+                .await;
+            let tool_calls = collect_tool_calls(&responses);
+            assert_eq!(
+                tool_calls.len(),
+                2,
+                "{label}: expected both parallel tool calls, got {tool_calls:?}"
+            );
+            assert_eq!(tool_calls[0].0, "read_file", "{label}");
+            assert_eq!(tool_calls[1].0, "list_dir", "{label}");
+            let leaked_content: String = responses
+                .iter()
+                .filter_map(|r| r.data.as_ref())
+                .flat_map(|d| d.choices.iter())
+                .filter_map(|c| c.delta.content.as_ref())
+                .filter_map(|content| match content {
+                    dynamo_protocols::types::ChatCompletionMessageContent::Text(t) => {
+                        Some(t.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                leaked_content.is_empty(),
+                "{label}: second tool call leaked into delta.content: {leaked_content:?}"
+            );
+            assert_eq!(
+                final_finish_reason(&responses),
+                Some(FinishReason::ToolCalls),
+                "{label}"
+            );
+        }
+    }
 }
