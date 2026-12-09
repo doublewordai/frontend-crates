@@ -624,6 +624,7 @@ fn parser_map_structural_tag_smoke() {
         "kimi_k2",
         "kimi_k3",
         "inkling",
+        "ergo",
     ];
 
     for name in names {
@@ -647,4 +648,101 @@ fn parser_map_structural_tag_smoke() {
 
         assert_eq!(tag["type"], "structural_tag", "'{name}'");
     }
+}
+
+#[test]
+fn ergo_config_builds_token_triggered_tags_for_auto_required_and_named() {
+    let tools = sample_tools();
+    let config = ToolCallConfig::ergo();
+    let builder = config
+        .structural_tag_builder
+        .as_ref()
+        .expect("ergo should provide a structural tag builder");
+
+    // 1. tool_choice=auto with strict schema mode
+    let auto_choice = ToolChoice::Auto;
+    let c_auto = ctx(&auto_choice, &tools, None, StructuralTagSchemaMode::Strict);
+    let parsed_auto = builder
+        .build_tool_call_format(&c_auto)
+        .expect("auto build should not error")
+        .expect("auto build should return Some");
+    let fmt = &parsed_auto["format"];
+    assert_eq!(fmt["type"], "token_triggered_tags");
+    assert_eq!(fmt["trigger_tokens"], json!([10]));
+    assert_eq!(fmt["at_least_one"], false);
+    assert_eq!(fmt["stop_after_first"], false);
+    let excluded = fmt["exclude_tokens"].as_array().unwrap();
+    assert!(excluded.contains(&json!(8))); // <ctrl1>
+    assert!(excluded.contains(&json!(9))); // <ctrl2>
+    assert!(excluded.contains(&json!(11))); // <ctrl4>
+    assert!(!excluded.contains(&json!(1))); // <eos> allowed
+    assert!(!excluded.contains(&json!(10))); // <ctrl3> allowed
+    assert!(!excluded.contains(&json!(248))); // <ctrl100> allowed
+
+    let tags = fmt["tags"].as_array().unwrap();
+    assert_eq!(tags.len(), tools.len());
+    for (tag, tool) in tags.iter().zip(&tools) {
+        assert_eq!(tag["type"], "tag");
+        assert_eq!(tag["begin"], json!({"type": "token", "token": 10}));
+        assert_eq!(tag["end"], json!({"type": "token", "token": 11}));
+        let seq = tag["content"]["elements"].as_array().unwrap();
+        assert_eq!(tag["content"]["type"], "sequence");
+        assert_eq!(seq.len(), 3);
+        assert_eq!(seq[0]["type"], "const_string");
+        assert_eq!(
+            seq[0]["value"],
+            format!("{{\"name\":\"{}\",\"arguments\":", tool.name)
+        );
+        assert_eq!(seq[1]["type"], "json_schema");
+        assert_eq!(seq[1]["style"], "json");
+        assert_eq!(seq[2], json!({"type": "const_string", "value": "}"}));
+    }
+
+    // 2. tool_choice=named with parallel_tool_calls=false
+    let named_choice = ToolChoice::Named("get_weather".to_string());
+    let c_named = ctx(
+        &named_choice,
+        &tools,
+        Some(false),
+        StructuralTagSchemaMode::Auto,
+    );
+    let parsed_named = builder
+        .build_tool_call_format(&c_named)
+        .expect("named build should not error")
+        .expect("named build should return Some");
+    let fmt_named = &parsed_named["format"];
+    assert_eq!(fmt_named["type"], "token_triggered_tags");
+    assert_eq!(fmt_named["at_least_one"], true);
+    assert_eq!(fmt_named["stop_after_first"], true);
+    assert_eq!(fmt_named["tags"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fmt_named["tags"][0]["content"]["elements"][0]["value"],
+        "{\"name\":\"get_weather\",\"arguments\":"
+    );
+
+    // 3. tool_choice=required with starts_in_reasoning=true wraps with token <ctrl2> (id 9)
+    let req_choice = ToolChoice::Required;
+    let mut c_req = ctx(&req_choice, &tools, None, StructuralTagSchemaMode::Strict);
+    c_req.starts_in_reasoning = true;
+    let parsed_req = builder
+        .build_tool_call_format(&c_req)
+        .expect("required+reasoning build should not error")
+        .expect("required+reasoning build should return Some");
+    assert_eq!(parsed_req["format"]["type"], "sequence");
+    let elems = parsed_req["format"]["elements"].as_array().unwrap();
+    assert_eq!(elems.len(), 2);
+    assert_eq!(elems[0]["type"], "tag");
+    assert_eq!(elems[0]["end"], json!({"type": "token", "token": 9}));
+    assert_eq!(elems[1]["type"], "token_triggered_tags");
+    assert_eq!(elems[1]["at_least_one"], true);
+
+    // 4. tool_choice=none ban tag excludes <ctrl3>
+    let ban = builder
+        .build_tool_call_ban()
+        .expect("ban build should not error")
+        .expect("ergo should build a ban tag");
+    assert_eq!(
+        ban["format"]["content"]["exclude_tokens"],
+        json!(["<ctrl3>"])
+    );
 }
