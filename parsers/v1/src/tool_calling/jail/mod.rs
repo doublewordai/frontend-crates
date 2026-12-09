@@ -837,6 +837,10 @@ impl ChoiceJailState {
             )
             .await;
         unjailed_choice.logprobs = jail_logprobs;
+        let had_streamed_calls = self
+            .guided_cursor
+            .as_ref()
+            .is_some_and(|cursor| !cursor.streamed().is_empty());
         // Count what this payload REBUILT, not what survives subtraction. A fully
         // streamed call leaves no chunk behind, so counting survivors would leave the
         // offset at zero and the next payload would reuse this payload's tool indices.
@@ -844,7 +848,7 @@ impl ChoiceJailState {
 
         if unjailed_choice.delta.tool_calls.is_some() {
             emissions.push(ChoiceEmission::ToolCall(unjailed_choice));
-        } else {
+        } else if !(had_streamed_calls && is_empty_post_stream_choice(&unjailed_choice)) {
             emissions.push(ChoiceEmission::Content(unjailed_choice));
         }
 
@@ -1037,6 +1041,10 @@ impl ChoiceJailState {
                 .await;
             // Attach the full accumulated logprobs to the final choice
             final_choice.logprobs = self.take_accumulated_logprobs();
+            let had_streamed_calls = self
+                .guided_cursor
+                .as_ref()
+                .is_some_and(|cursor| !cursor.streamed().is_empty());
             // Same rule as normal completion: a truncated payload still rebuilds every
             // call in full here, so anything the cursor already streamed must be
             // subtracted or its arguments are delivered twice.
@@ -1057,6 +1065,8 @@ impl ChoiceJailState {
             // Determine emission type
             if final_choice.delta.tool_calls.is_some() {
                 Some(ChoiceEmission::ToolCall(final_choice))
+            } else if had_streamed_calls && is_empty_post_stream_choice(&final_choice) {
+                None
             } else {
                 Some(ChoiceEmission::Content(final_choice))
             }
@@ -1075,6 +1085,20 @@ impl ChoiceJailState {
             None
         }
     }
+}
+
+fn is_empty_post_stream_choice(choice: &ChatChoiceStream) -> bool {
+    let empty_content = match &choice.delta.content {
+        None => true,
+        Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(t)) => t.is_empty(),
+        Some(dynamo_protocols::types::ChatCompletionMessageContent::Parts(p)) => p.is_empty(),
+    };
+    empty_content
+        && choice.delta.tool_calls.is_none()
+        && choice.delta.reasoning_content.is_none()
+        && choice.delta.refusal.is_none()
+        && choice.finish_reason.is_none()
+        && choice.logprobs.is_none()
 }
 
 /// Collection of choice jail states with deterministic ordering
@@ -1478,17 +1502,46 @@ impl JailedStream {
 
         match self.emission_mode {
             EmissionMode::Packed => {
-                // Pack all choices into a single response
-                let mut response = base_response.clone();
-                response.choices = emissions.into_iter().map(|e| e.into_choice()).collect();
+                // Pack distinct choice indices into a single response, splitting into a
+                // fresh response whenever a choice index repeats so no SSE chunk ever
+                // carries duplicate `index` entries (OpenAI streaming spec requires unique
+                // choice indices per chunk; clients mapping choices by index otherwise
+                // overwrite earlier deltas such as the closing `}` of a guided tool call).
+                let mut responses = Vec::new();
+                let mut current_choices: Vec<ChatChoiceStream> = Vec::new();
+                let mut seen_indices: HashSet<u32> = HashSet::new();
 
-                vec![Annotated {
-                    data: Some(response),
-                    id,
-                    event,
-                    comment,
-                    error: None,
-                }]
+                for emission in emissions {
+                    let choice = emission.into_choice();
+                    if !seen_indices.insert(choice.index) {
+                        let mut response = base_response.clone();
+                        response.choices = std::mem::take(&mut current_choices);
+                        responses.push(Annotated {
+                            data: Some(response),
+                            id: id.clone(),
+                            event: event.clone(),
+                            comment: comment.clone(),
+                            error: None,
+                        });
+                        seen_indices.clear();
+                        seen_indices.insert(choice.index);
+                    }
+                    current_choices.push(choice);
+                }
+
+                if !current_choices.is_empty() {
+                    let mut response = base_response.clone();
+                    response.choices = current_choices;
+                    responses.push(Annotated {
+                        data: Some(response),
+                        id,
+                        event,
+                        comment,
+                        error: None,
+                    });
+                }
+
+                responses
             }
             EmissionMode::SingleChoicePerChunk => {
                 // Emit each choice in a separate response
