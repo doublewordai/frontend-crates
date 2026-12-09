@@ -35,8 +35,13 @@ impl Serialize for StructuralTag {
 pub enum Format {
     /// `{"type": "tag", "begin": ..., "content": ..., "end": ...}`
     Tag(TagFormat),
+    /// `{"type": "tag", ...}` with token-ID delimiters (for SentencePiece CONTROL tokens).
+    #[serde(rename = "tag")]
+    TokenTag(TokenTagFormat),
     /// `{"type": "triggered_tags", "triggers": [...], "tags": [...], ...}`
     TriggeredTags(TriggeredTagsFormat),
+    /// `{"type": "token_triggered_tags", "trigger_tokens": [...], "tags": [...], ...}`
+    TokenTriggeredTags(TokenTriggeredTagsFormat),
     /// `{"type": "tags_with_separator", "tags": [...], "separator": ..., ...}`
     TagsWithSeparator(TagsWithSeparatorFormat),
     /// `{"type": "sequence", "elements": [...]}`
@@ -81,11 +86,69 @@ impl Serialize for TagFormat {
     }
 }
 
+/// Single-token format node (`{"type": "token", "token": 10}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenFormat {
+    pub token: u32,
+}
+
+impl Serialize for TokenFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("type", "token")?;
+        map.serialize_entry("token", &self.token)?;
+        map.end()
+    }
+}
+
+/// Delimiter for [`TokenTagFormat`]: either a literal string or a single token ID.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum TagDelimiter {
+    Text(String),
+    Token(TokenFormat),
+}
+
+/// `tag` format whose `begin` / `end` delimiters may be token IDs (e.g.
+/// SentencePiece CONTROL tokens whose decoded text is empty).
+///
+/// Always serializes with `"type": "tag"` so it is valid both as a
+/// standalone format node and inside [`TokenTriggeredTagsFormat::tags`].
+#[derive(Debug, Clone)]
+pub struct TokenTagFormat {
+    pub begin: TagDelimiter,
+    pub content: Box<Format>,
+    pub end: TagDelimiter,
+}
+
+impl Serialize for TokenTagFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("type", "tag")?;
+        map.serialize_entry("begin", &self.begin)?;
+        map.serialize_entry("content", &self.content)?;
+        map.serialize_entry("end", &self.end)?;
+        map.end()
+    }
+}
+
 /// `triggered_tags`: free text until a trigger, then one of the configured tags.
 #[derive(Debug, Clone, Serialize)]
 pub struct TriggeredTagsFormat {
     pub triggers: Vec<String>,
     pub tags: Vec<TagFormat>,
+    pub at_least_one: bool,
+    pub stop_after_first: bool,
+}
+
+/// `token_triggered_tags`: free text until one of `trigger_tokens` is sampled,
+/// then one of the configured tags is matched.
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenTriggeredTagsFormat {
+    pub trigger_tokens: Vec<u32>,
+    pub tags: Vec<TokenTagFormat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tokens: Vec<u32>,
     pub at_least_one: bool,
     pub stop_after_first: bool,
 }

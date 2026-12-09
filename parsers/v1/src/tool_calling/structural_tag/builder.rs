@@ -3,12 +3,15 @@
 
 //! Public structural tag builder API used by the Dynamo preprocessor.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::tool_calling::{ToolChoice, ToolDefinition};
 
 use super::dsml::{self, DsmlToolCallsConfig};
+use super::ergo;
 use super::format::{
     AnyTextFormat, AnyTokensFormat, Format, SequenceFormat, StructuralTag, TagFormat,
 };
@@ -129,6 +132,9 @@ pub enum StructuralTagBuilder {
 
     /// Kimi K3's native XTML response/tools channel format.
     KimiK3,
+
+    /// Amazon Ergo's SentencePiece CONTROL-token tool-call format (`token_triggered_tags`).
+    Ergo,
 }
 
 impl StructuralTagBuilder {
@@ -149,6 +155,7 @@ impl StructuralTagBuilder {
             Self::DsmlToolCalls(config) => dsml::build_dsml_tool_calls(config, ctx)?,
             Self::KimiK2 => kimi_k2::build_kimi_k2(ctx)?,
             Self::KimiK3 => kimi_k3::build_kimi_k3(ctx)?,
+            Self::Ergo => ergo::build_ergo(ctx)?,
         };
 
         structural_tag
@@ -169,14 +176,18 @@ impl StructuralTagBuilder {
             return Ok(suffix);
         }
 
-        let reasoning_end = self.reasoning_end().ok_or_else(|| {
-            anyhow::anyhow!("reasoning end tag is not configured for structural tag")
-        })?;
-        let reasoning_prefix = Format::Tag(TagFormat {
-            begin: String::new(),
-            content: Box::new(Format::AnyText(AnyTextFormat { excludes: vec![] })),
-            end: reasoning_end.to_string(),
-        });
+        let reasoning_prefix = if matches!(self, Self::Ergo) {
+            ergo::build_ergo_reasoning_prefix()
+        } else {
+            let reasoning_end = self.reasoning_end().ok_or_else(|| {
+                anyhow::anyhow!("reasoning end tag is not configured for structural tag")
+            })?;
+            Format::Tag(TagFormat {
+                begin: String::new(),
+                content: Box::new(Format::AnyText(AnyTextFormat { excludes: vec![] })),
+                end: reasoning_end.to_string(),
+            })
+        };
 
         Ok(StructuralTag {
             format: Format::Sequence(SequenceFormat {
@@ -212,11 +223,13 @@ impl StructuralTagBuilder {
 
     /// Returns the tokens to ban for `tool_choice="none"`.
     pub fn ban_tokens(&self) -> &[String] {
+        static ERGO_BAN_TOKENS: OnceLock<Vec<String>> = OnceLock::new();
         match self {
             Self::TriggeredTags(config) => &config.tool_call_ban_tokens,
             Self::DsmlToolCalls(config) => &config.tool_call_ban_tokens,
             Self::KimiK2 => &[],
             Self::KimiK3 => &[],
+            Self::Ergo => ERGO_BAN_TOKENS.get_or_init(|| vec!["<ctrl3>".to_string()]),
         }
     }
 
@@ -228,6 +241,7 @@ impl StructuralTagBuilder {
             // generates the opening `<think>` itself and needs a separate path.
             Self::KimiK2 => Some("</think>"),
             Self::KimiK3 => Some("<|close|>think<|sep|>"),
+            Self::Ergo => Some("<ctrl2>"),
         }
     }
 }

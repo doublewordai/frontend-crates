@@ -600,19 +600,7 @@ impl ToolCallConfig {
                 discard_unparseable_wrapper: true,
                 ..Default::default()
             }),
-            structural_tag_builder: Some(StructuralTagBuilder::TriggeredTags(
-                TriggeredTagsConfig {
-                    begin_template: format!(
-                        "<ctrl3>{{\"name\":\"{}\",\"arguments\":",
-                        TOOL_NAME_PLACEHOLDER
-                    ),
-                    end_template: "}<ctrl4>".to_string(),
-                    triggers: vec!["<ctrl3>".to_string()],
-                    content_style: JsonSchemaStyle::Json,
-                    tool_call_ban_tokens: vec!["<ctrl3>".to_string()],
-                    reasoning_end: Some("<ctrl2>".to_string()),
-                },
-            )),
+            structural_tag_builder: Some(StructuralTagBuilder::Ergo),
         }
     }
 
