@@ -542,3 +542,134 @@ async fn a_sparse_streamed_call_is_not_rebuilt_on_a_dense_index() {
         "the completion parser rebuilt the streamed call on another index"
     );
 }
+
+#[tokio::test]
+async fn guided_streaming_never_emits_duplicate_choice_indices_on_closing_brace() {
+    let cases: Vec<(&str, JailedStream, Vec<&str>, &str)> = vec![
+        (
+            "named",
+            JailedStream::builder()
+                .tool_choice_named("calculate".to_string())
+                .guided_streaming(true)
+                .build(),
+            vec!["{\n", "\"expression\": \"How are you?\"\n", "}"],
+            "{\n\"expression\": \"How are you?\"\n}",
+        ),
+        (
+            "required",
+            JailedStream::builder()
+                .tool_choice_required()
+                .guided_streaming(true)
+                .build(),
+            vec![
+                "[{\"name\":\"calculate\",\"parameters\":{\n",
+                "\"expression\": \"How are you?\"\n",
+                "}}]",
+            ],
+            "{\n\"expression\": \"How are you?\"\n}",
+        ),
+    ];
+
+    for (label, jail, parts, expected_args) in cases {
+        let mut chunks: Vec<_> = parts.into_iter().map(chunk).collect();
+        let mut stop = chunk("");
+        stop.data.as_mut().unwrap().choices[0].delta.role = None;
+        stop.data.as_mut().unwrap().choices[0].delta.content = None;
+        stop.data.as_mut().unwrap().choices[0].finish_reason =
+            Some(dynamo_protocols::types::FinishReason::Stop);
+        chunks.push(stop);
+
+        let results: Vec<_> = jail
+            .apply_with_finish_reason(stream::iter(chunks))
+            .collect()
+            .await;
+
+        // Strict OpenAI SSE invariant: no single chunk may contain duplicate choice indices,
+        // and a client that maps `chunk.choices` by `choice.index` (last-write-wins per chunk)
+        // must still receive the closing `}` and reconstruct valid JSON.
+        let mut reconstructed = String::new();
+        for (chunk_idx, result) in results.iter().enumerate() {
+            let Some(data) = result.data.as_ref() else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut by_choice_index = std::collections::BTreeMap::new();
+            for choice in &data.choices {
+                assert!(
+                    seen.insert(choice.index),
+                    "{label}: chunk {chunk_idx} emitted duplicate choice.index {}: {:?}",
+                    choice.index,
+                    data.choices
+                );
+                by_choice_index.insert(choice.index, choice);
+            }
+            if let Some(choice) = by_choice_index.get(&0)
+                && let Some(calls) = choice.delta.tool_calls.as_ref()
+            {
+                for call in calls {
+                    if let Some(func) = call.function.as_ref()
+                        && let Some(args) = func.arguments.as_ref()
+                    {
+                        reconstructed.push_str(args);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(reconstructed, expected_args, "{label}: lost closing brace");
+        let parsed: serde_json::Value = serde_json::from_str(&reconstructed)
+            .expect("reconstructed arguments must be valid JSON");
+        assert_eq!(parsed["expression"], "How are you?", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn packed_mode_splits_repeated_choice_index_when_completed_choice_carries_logprobs() {
+    let c1 = chunk("{\"expression\": \"2+2\"");
+    let mut c2 = chunk("}");
+    // Attach logprobs so the completed choice is non-empty after subtracting streamed calls.
+    c2.data.as_mut().unwrap().choices[0].logprobs =
+        Some(dynamo_protocols::types::ChatChoiceLogprobs {
+            content: Some(Vec::new()),
+            refusal: None,
+        });
+    let mut stop = chunk("");
+    stop.data.as_mut().unwrap().choices[0].delta.role = None;
+    stop.data.as_mut().unwrap().choices[0].delta.content = None;
+    stop.data.as_mut().unwrap().choices[0].finish_reason =
+        Some(dynamo_protocols::types::FinishReason::Stop);
+    let results: Vec<_> = JailedStream::builder()
+        .tool_choice_named("calculate".to_string())
+        .guided_streaming(true)
+        .packed_emission()
+        .build()
+        .apply_with_finish_reason(stream::iter(vec![c1, c2, stop]))
+        .collect()
+        .await;
+
+    let mut args = String::new();
+    for (chunk_idx, result) in results.iter().enumerate() {
+        let Some(data) = result.data.as_ref() else {
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for choice in &data.choices {
+            assert!(
+                seen.insert(choice.index),
+                "chunk {chunk_idx} packed duplicate choice.index {}: {:?}",
+                choice.index,
+                data.choices
+            );
+            if let Some(calls) = choice.delta.tool_calls.as_ref() {
+                for call in calls {
+                    if let Some(func) = call.function.as_ref()
+                        && let Some(a) = func.arguments.as_ref()
+                    {
+                        args.push_str(a);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(args, "{\"expression\": \"2+2\"}");
+}
