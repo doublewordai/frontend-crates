@@ -87,6 +87,7 @@ pub(crate) enum JsonSchemaStyle {
     QwenXml,
     DeepseekXml,
     GlmXml,
+    MinimaxM3Xml,
 }
 
 #[derive(Debug, Clone, Serialize)]
