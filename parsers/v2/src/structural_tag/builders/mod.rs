@@ -7,10 +7,17 @@ mod minimax_m3;
 mod qwen3_coder;
 mod templated_tool_calls;
 
-pub(crate) use deepseek_dsml::DEEPSEEK_DSML;
+pub(crate) use deepseek_dsml::{DEEPSEEK_DSML, DEEPSEEK_DSML_V41};
 pub(crate) use glm47::GLM47;
 pub(crate) use minimax_m3::MINIMAX_M3;
 pub(crate) use qwen3_coder::QWEN3_CODER;
+
+pub(crate) fn unified_only_builder(family: &str) -> Option<&'static StructuralTagBuilder> {
+    match family {
+        "deepseek_v41" => Some(&DEEPSEEK_DSML_V41),
+        _ => None,
+    }
+}
 
 use serde_json::Value;
 
@@ -81,7 +88,7 @@ impl StructuralTagBuilder {
                 .grammar
                 .build_tool_calls_only(&policy, options.tool_arguments_any_order)?,
         };
-        let format = if options.reasoning_boundary == ReasoningBoundary::StructuralTag {
+        let mut format = if options.reasoning_boundary == ReasoningBoundary::StructuralTag {
             wrap_reasoning_if_needed(
                 context.starts_in_reasoning,
                 self.grammar,
@@ -91,6 +98,7 @@ impl StructuralTagBuilder {
         } else {
             format
         };
+        super::wire::reserve_v41_closing_prefix(&mut format);
         serialize(StructuralTag { format }).map(Some)
     }
 }
@@ -135,6 +143,8 @@ pub(super) trait ToolCallGrammar: Send + Sync {
                     json_schema: schema.clone(),
                     style: JsonSchemaStyle::Json,
                     any_order: false,
+                    max_whitespace_cnt: None,
+                    excludes: Vec::new(),
                 }),
             ],
         }))

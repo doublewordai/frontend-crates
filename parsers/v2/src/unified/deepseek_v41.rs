@@ -13,10 +13,10 @@ use crate::unified::{
     GuidedInvokePrefix, GuidedInvokePrefixContext, GuidedRouted, ScannerUnified, UnifiedParser,
 };
 
-const BLOCK_START: &str = "<｜DSML｜ calls>";
-const BLOCK_END: &str = "</｜DSML｜ calls>";
-const INVOKE_START: &str = "<｜DSML｜ invoke name=\"";
-const INVOKE_END: &str = "</｜DSML｜ invoke>";
+pub(crate) const BLOCK_START: &str = "<｜DSML｜ calls>";
+pub(crate) const BLOCK_END: &str = "</｜DSML｜ calls>";
+pub(crate) const INVOKE_START: &str = "<｜DSML｜ invoke name=\"";
+pub(crate) const INVOKE_END: &str = "</｜DSML｜ invoke>";
 const PARAMETER_START: &str = "<｜DSML｜ parameter name=\"";
 const PARAMETER_END: &str = "</｜DSML｜ parameter>";
 

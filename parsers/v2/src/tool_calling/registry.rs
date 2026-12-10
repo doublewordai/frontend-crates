@@ -89,7 +89,9 @@ pub fn create_tool_parser_for_family(
 
 /// Return the structural-tag builder registered for a model family, if any.
 pub fn structural_tag_builder_for_family(family: &str) -> Option<&'static StructuralTagBuilder> {
-    family_spec(family).and_then(|spec| spec.structural_tag_builder)
+    family_spec(family)
+        .and_then(|spec| spec.structural_tag_builder)
+        .or_else(|| crate::structural_tag::builders::unified_only_builder(family))
 }
 
 #[cfg(test)]
@@ -114,6 +116,7 @@ mod tests {
     fn structural_tag_capability_is_declared_in_the_family_registry() {
         assert!(structural_tag_builder_for_family("qwen3_coder").is_some());
         assert!(structural_tag_builder_for_family("deepseek_v4").is_some());
+        assert!(structural_tag_builder_for_family("deepseek_v41").is_some());
         assert!(structural_tag_builder_for_family("glm47").is_some());
         assert!(structural_tag_builder_for_family("minimax_m3").is_some());
         assert!(structural_tag_builder_for_family("gemma4").is_none());
@@ -132,6 +135,7 @@ mod tests {
         for (family, trigger) in [
             ("qwen3_coder", "<tool_call>\n<function="),
             ("deepseek_v4", "<｜DSML｜tool_calls>"),
+            ("deepseek_v41", "<｜DSML｜ calls>"),
             ("glm47", "<tool_call>"),
             ("minimax_m3", "]<]minimax[>[<tool_call>"),
         ] {
