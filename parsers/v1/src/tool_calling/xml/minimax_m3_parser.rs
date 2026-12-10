@@ -270,14 +270,18 @@ fn parse_parameters(
         let raw_value = &body[value_start..value_end];
         let (required, alternatives) =
             SchemaWalker::new(root_schema).parameter_schemas(parameter_name);
-        let union;
-        let schema = match (required.first(), alternatives.as_slice()) {
-            (Some(schema), _) => Some(*schema),
-            (None, []) => param_config.get(parameter_name),
-            (None, [schema]) => Some(*schema),
-            (None, _) => {
-                union = serde_json::json!({ "anyOf": alternatives });
-                Some(&union)
+        let combined;
+        let schema = match (required.as_slice(), alternatives.as_slice()) {
+            ([schema], _) => Some(*schema),
+            (schemas @ [_, _, ..], _) => {
+                combined = serde_json::json!({ "allOf": schemas });
+                Some(&combined)
+            }
+            ([], []) => param_config.get(parameter_name),
+            ([], [schema]) => Some(*schema),
+            ([], _) => {
+                combined = serde_json::json!({ "anyOf": alternatives });
+                Some(&combined)
             }
         };
         let value = parse_parameter_value(raw_value, schema, root_schema, config);
@@ -828,10 +832,29 @@ impl<'a> SchemaWalker<'a> {
         })
     }
 
+    fn local_ref_target(&self, schema: &'a Value) -> Option<&'a Value> {
+        let reference = schema.get("$ref")?.as_str()?;
+        let fragment = reference.strip_prefix('#')?;
+        let pointer = percent_decode_utf8(fragment)?;
+        self.root.pointer(&pointer)
+    }
+
     // Nested XML identifies an object, but does not choose among object variants.
     fn object_child(&mut self, schema: &'a Value, tag: &str) -> Option<&'a Value> {
         self.with_schema(schema, None, |walker, schema| {
             if let Some(child) = schema.get("properties").and_then(|props| props.get(tag)) {
+                return Some(child);
+            }
+            if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+                for branch in branches {
+                    if let Some(child) = walker.object_child(branch, tag) {
+                        return Some(child);
+                    }
+                }
+            }
+            if let Some(target) = walker.local_ref_target(schema)
+                && let Some(child) = walker.object_child(target, tag)
+            {
                 return Some(child);
             }
             if let Some(additional) = schema
@@ -901,16 +924,107 @@ impl<'a> SchemaWalker<'a> {
         permitted && !self.exhausted
     }
 
+    fn permits_type(&mut self, schema: &'a Value, expected: &str) -> bool {
+        self.with_schema(schema, true, |walker, schema| {
+            if schema == &Value::Bool(false) {
+                return false;
+            }
+            if let Some(ty) = schema.get("type") {
+                let allowed = ty
+                    .as_str()
+                    .is_some_and(|declared| declared_type_permits(declared, expected))
+                    || ty.as_array().is_some_and(|types| {
+                        types
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|declared| declared_type_permits(declared, expected))
+                    });
+                if !allowed {
+                    return false;
+                }
+            } else {
+                if let Some(value) = schema.get("const")
+                    && !value_matches_type(value, expected)
+                {
+                    return false;
+                }
+                if let Some(values) = schema.get("enum").and_then(Value::as_array)
+                    && !values
+                        .iter()
+                        .any(|value| value_matches_type(value, expected))
+                {
+                    return false;
+                }
+                if let Some(target) = walker.local_ref_target(schema)
+                    && !walker.permits_type(target, expected)
+                {
+                    return false;
+                }
+            }
+            for keyword in ["allOf", "anyOf", "oneOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    let possible = if keyword == "allOf" {
+                        branches
+                            .iter()
+                            .all(|branch| walker.permits_type(branch, expected))
+                    } else {
+                        branches
+                            .iter()
+                            .any(|branch| walker.permits_type(branch, expected))
+                    };
+                    if !possible {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    }
+
     fn has_type(&mut self, schema: Option<&'a Value>, expected: &str) -> bool {
         let Some(schema) = schema else {
             return false;
         };
         self.with_schema(schema, false, |walker, schema| {
-            if let Some(ty) = schema.get("type")
-                && (ty.as_str() == Some(expected)
-                    || ty
-                        .as_array()
-                        .is_some_and(|types| types.iter().any(|ty| ty.as_str() == Some(expected))))
+            if let Some(ty) = schema.get("type") {
+                if ty
+                    .as_str()
+                    .is_some_and(|declared| normalize_type_name(declared) == expected)
+                    || ty.as_array().is_some_and(|types| {
+                        types
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|declared| normalize_type_name(declared) == expected)
+                    })
+                {
+                    return true;
+                }
+            } else {
+                if let Some(value) = schema.get("const")
+                    && value_matches_type(value, expected)
+                {
+                    return true;
+                }
+                if let Some(values) = schema.get("enum").and_then(Value::as_array)
+                    && values
+                        .iter()
+                        .any(|value| value_matches_type(value, expected))
+                {
+                    return true;
+                }
+                if let Some(target) = walker.local_ref_target(schema)
+                    && walker.has_type(Some(target), expected)
+                {
+                    return true;
+                }
+            }
+            if let Some(branches) = schema.get("allOf").and_then(Value::as_array)
+                && branches
+                    .iter()
+                    .any(|branch| walker.has_type(Some(branch), expected))
+                && branches
+                    .iter()
+                    .all(|branch| walker.permits_type(branch, expected))
             {
                 return true;
             }
@@ -932,7 +1046,12 @@ impl<'a> SchemaWalker<'a> {
             if let Some(items) = schema.get("items") {
                 return Some(items);
             }
-            for key in ["anyOf", "oneOf"] {
+            if let Some(target) = walker.local_ref_target(schema)
+                && let Some(items) = walker.array_item(Some(target))
+            {
+                return Some(items);
+            }
+            for key in ["allOf", "anyOf", "oneOf"] {
                 if let Some(options) = schema.get(key).and_then(Value::as_array) {
                     for option in options {
                         if let Some(items) = walker.array_item(Some(option)) {
@@ -943,6 +1062,33 @@ impl<'a> SchemaWalker<'a> {
             }
             None
         })
+    }
+}
+
+fn normalize_type_name(name: &str) -> &str {
+    match name {
+        "int" => "integer",
+        "bool" => "boolean",
+        "float" | "double" => "number",
+        other => other,
+    }
+}
+
+fn declared_type_permits(declared: &str, expected: &str) -> bool {
+    let declared = normalize_type_name(declared);
+    declared == expected || (declared == "number" && expected == "integer")
+}
+
+fn value_matches_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
     }
 }
 
@@ -2040,5 +2186,81 @@ NS|</tool_call>"#;
                 serde_json::json!("2")
             );
         }
+    }
+
+    #[test]
+    fn property_level_all_of_enum_const_and_ref_siblings_preserve_types() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({
+            "$defs": {
+                "Count": {"type": "integer"},
+                "Filter": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer"}}
+                }
+            },
+            "type": "object",
+            "properties": {
+                "days": {"allOf": [{"type": "integer"}, {"minimum": 1, "maximum": 7}]},
+                "narrowed": {"allOf": [{"type": ["string", "integer"]}, {"type": "integer"}]},
+                "enabled": {"allOf": [{"type": "boolean"}]},
+                "scores": {"allOf": [{"type": "array"}, {"items": {"type": "integer"}}]},
+                "nested": {
+                    "allOf": [
+                        {"type": "object", "properties": {"count": {"type": "integer"}}},
+                        {"required": ["count"]}
+                    ]
+                },
+                "level": {"enum": [1, 2, 3]},
+                "always": {"const": true},
+                "ref_min": {"$ref": "#/$defs/Count", "minimum": 1},
+                "ref_obj": {"$ref": "#/$defs/Filter", "required": ["limit"]},
+                "short_int": {"type": "int"}
+            }
+        });
+        let raw = format!(
+            "{tok}<days>3{tok}</days>\
+             {tok}<narrowed>42{tok}</narrowed>\
+             {tok}<enabled>true{tok}</enabled>\
+             {tok}<scores>{tok}<item>10{tok}</item>{tok}<item>20{tok}</item>{tok}</scores>\
+             {tok}<nested>{tok}<count>5{tok}</count>{tok}</nested>\
+             {tok}<level>2{tok}</level>\
+             {tok}<always>true{tok}</always>\
+             {tok}<ref_min>9{tok}</ref_min>\
+             {tok}<ref_obj>{tok}<limit>15{tok}</limit>{tok}</ref_obj>\
+             {tok}<short_int>7{tok}</short_int>"
+        );
+        assert_eq!(
+            parse_with_parameters(parameters, &raw),
+            serde_json::json!({
+                "days": 3,
+                "narrowed": 42,
+                "enabled": true,
+                "scores": [10, 20],
+                "nested": {"count": 5},
+                "level": 2,
+                "always": true,
+                "ref_min": 9,
+                "ref_obj": {"limit": 15},
+                "short_int": 7
+            })
+        );
+    }
+
+    #[test]
+    fn top_level_all_of_merges_multiple_declarations_for_same_parameter() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({
+            "type": "object",
+            "allOf": [
+                {"properties": {"days": {"minimum": 1, "maximum": 7}}},
+                {"properties": {"days": {"type": "integer"}}}
+            ]
+        });
+        let raw = format!("{tok}<days>3{tok}</days>");
+        assert_eq!(
+            parse_with_parameters(parameters, &raw),
+            serde_json::json!({"days": 3})
+        );
     }
 }
