@@ -67,6 +67,7 @@ pub(crate) fn build_triggered_tags(
                 content: Box::new(Format::JsonSchema(JsonSchemaFormat {
                     json_schema: resolve_tool_schema(tool, strict_schema),
                     style: config.content_style,
+                    max_whitespace_cnt: None,
                 })),
                 end: config.end_template.clone(),
             }

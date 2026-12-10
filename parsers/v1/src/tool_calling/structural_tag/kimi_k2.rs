@@ -54,6 +54,7 @@ fn call_tag(tool: &ToolDefinition, strict_schema: bool) -> TagFormat {
                 Format::JsonSchema(JsonSchemaFormat {
                     json_schema: tool_schema(tool, strict_schema),
                     style: JsonSchemaStyle::Json,
+                    max_whitespace_cnt: None,
                 }),
             ],
         })),

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::Tool;
 
-use super::builders::{DEEPSEEK_DSML, GLM47, MINIMAX_M3, QWEN3_CODER};
+use super::builders::{DEEPSEEK_DSML, DEEPSEEK_DSML_V41, GLM47, MINIMAX_M3, QWEN3_CODER};
 use super::test_support::{build, build_context, tools};
 use super::{
     ReasoningBoundary, StructuralTagContext, StructuralTagOptions, StructuralTagSchemaMode,
@@ -74,6 +74,14 @@ fn common_builder_closes_prompt_opened_reasoning_before_tool_output() {
             "deepseek_v4",
             &DEEPSEEK_DSML,
             "<｜DSML｜tool_calls>",
+            "</think>",
+            Some("\n\n"),
+            None,
+        ),
+        (
+            "deepseek_v41",
+            &DEEPSEEK_DSML_V41,
+            "<｜DSML｜ calls>",
             "</think>",
             Some("\n\n"),
             None,
@@ -156,6 +164,13 @@ fn auto_closes_prompt_opened_reasoning_before_triggered_dispatch() {
             "</think>",
             None,
         ),
+        (
+            "deepseek_v41",
+            &DEEPSEEK_DSML_V41,
+            "<｜DSML｜ calls>",
+            "</think>",
+            None,
+        ),
         ("glm47", &GLM47, "<tool_call>", "</think>", None),
         (
             "minimax_m3",
@@ -204,6 +219,7 @@ fn auto_with_structured_output_offers_tool_calls_only_or_schema_constrained_resp
     for (family, builder) in [
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41),
         ("glm47", &GLM47),
         ("minimax_m3", &MINIMAX_M3),
     ] {
@@ -241,6 +257,7 @@ fn auto_with_structured_output_honors_single_call_limit() {
     for (family, builder) in [
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41),
         ("glm47", &GLM47),
         ("minimax_m3", &MINIMAX_M3),
     ] {
@@ -266,6 +283,7 @@ fn auto_with_structured_output_closes_prompt_opened_reasoning_before_choice() {
     for (family, builder, reasoning_end, reasoning_suffix) in [
         ("qwen3_coder", &QWEN3_CODER, "</think>", Some("\n\n")),
         ("deepseek_v4", &DEEPSEEK_DSML, "</think>", None),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41, "</think>", None),
         ("glm47", &GLM47, "</think>", None),
         ("minimax_m3", &MINIMAX_M3, "</mm:think>", None),
     ] {
@@ -293,6 +311,7 @@ fn external_reasoning_boundary_builds_only_the_post_reasoning_suffix() {
     for (family, builder) in [
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41),
         ("glm47", &GLM47),
         ("minimax_m3", &MINIMAX_M3),
     ] {
@@ -366,6 +385,7 @@ fn required_and_named_choices_do_not_offer_final_response_branch() {
     for (family, builder) in [
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41),
         ("glm47", &GLM47),
         ("minimax_m3", &MINIMAX_M3),
     ] {
@@ -386,6 +406,7 @@ fn auto_with_empty_tools_needs_no_structural_tag() {
     for (family, builder) in [
         ("qwen3_coder", &QWEN3_CODER),
         ("deepseek_v4", &DEEPSEEK_DSML),
+        ("deepseek_v41", &DEEPSEEK_DSML_V41),
         ("glm47", &GLM47),
         ("minimax_m3", &MINIMAX_M3),
     ] {
