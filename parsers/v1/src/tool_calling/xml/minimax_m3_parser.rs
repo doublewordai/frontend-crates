@@ -222,7 +222,7 @@ fn parse_invoke_name(tag_attrs: &str) -> Option<String> {
     }
 
     let end = value.find(char::is_whitespace).unwrap_or(value.len());
-    if end == 0 {
+    if end == 0 || value[..end].contains(['\'', '"']) {
         None
     } else {
         Some(value[..end].trim().to_string())
@@ -237,7 +237,11 @@ fn parse_parameters(
     tools: Option<&[ToolDefinition]>,
 ) -> anyhow::Result<Map<String, Value>> {
     let parameter_start = parameter_start(config);
-    let param_config = get_arguments_config(function_name, tools);
+    let root_schema = get_arguments_config(function_name, tools).unwrap_or(&Value::Null);
+    let param_config = root_schema
+        .get("properties")
+        .filter(|value| value.is_object())
+        .unwrap_or(root_schema);
     let mut parameters = Map::new();
     let mut cursor = 0;
 
@@ -264,8 +268,19 @@ fn parse_parameters(
         };
         let value_end = value_start + value_end_rel;
         let raw_value = &body[value_start..value_end];
-        let schema = param_config.get(parameter_name);
-        let value = parse_parameter_value(raw_value, schema, config);
+        let (required, alternatives) =
+            SchemaWalker::new(root_schema).parameter_schemas(parameter_name);
+        let union;
+        let schema = match (required.first(), alternatives.as_slice()) {
+            (Some(schema), _) => Some(*schema),
+            (None, []) => param_config.get(parameter_name),
+            (None, [schema]) => Some(*schema),
+            (None, _) => {
+                union = serde_json::json!({ "anyOf": alternatives });
+                Some(&union)
+            }
+        };
+        let value = parse_parameter_value(raw_value, schema, root_schema, config);
         insert_parameter(&mut parameters, parameter_name.to_string(), value);
 
         cursor = value_end + parameter_end.len();
@@ -294,24 +309,26 @@ fn insert_parameter(parameters: &mut Map<String, Value>, key: String, value: Val
 fn parse_parameter_value(
     raw: &str,
     schema: Option<&Value>,
+    root_schema: &Value,
     config: &MiniMaxM3ParserConfig,
 ) -> Value {
     if raw.contains(parameter_start(config).as_str()) {
-        parse_nested_minimax_xml(raw, schema.cloned(), config)
+        parse_nested_minimax_xml(raw, schema, root_schema, config)
     } else {
-        convert_scalar_value(raw, schema)
+        convert_scalar_value(raw, schema, root_schema)
     }
 }
 
 // Parses nested parameter bodies such as arrays of `<item>` objects into JSON values.
 fn parse_nested_minimax_xml(
     raw: &str,
-    schema: Option<Value>,
+    schema: Option<&Value>,
+    root_schema: &Value,
     config: &MiniMaxM3ParserConfig,
 ) -> Value {
     let chunks: Vec<&str> = raw.split(config.namespace_token.as_str()).collect();
     let leading_text = chunks.first().copied().unwrap_or_default();
-    let root_value = if schema_has_type(schema.as_ref(), "array")
+    let root_value = if SchemaWalker::new(root_schema).has_type(schema, "array")
         && chunks
             .get(1)
             .is_some_and(|chunk| chunk.starts_with("<item>"))
@@ -323,12 +340,14 @@ fn parse_nested_minimax_xml(
     let mut stack = vec![StackItem {
         tag: None,
         value: root_value,
-        texts: if leading_text.is_empty() {
+        // Whitespace-only text before the first tag is formatting, not data.
+        texts: if leading_text.trim().is_empty() {
             Vec::new()
         } else {
             vec![leading_text.to_string()]
         },
         schema,
+        root_schema,
     }];
 
     for (chunk_index, chunk) in chunks.iter().enumerate().skip(1) {
@@ -345,7 +364,9 @@ fn parse_nested_minimax_xml(
                     break;
                 }
             }
-            if !trailing_text.is_empty() {
+            // Skip whitespace-only formatting between tags; otherwise it would
+            // append a spurious array element (or `$text`) to the parent node.
+            if !trailing_text.trim().is_empty() {
                 stack
                     .last_mut()
                     .expect("stack has current item")
@@ -360,28 +381,34 @@ fn parse_nested_minimax_xml(
                 .last()
                 .expect("stack has current item")
                 .schema_for_child(tag.as_str());
-            let child_value = if schema_has_type(child_schema.as_ref(), "array")
+            let child_value = if SchemaWalker::new(root_schema).has_type(child_schema, "array")
                 && chunks
                     .get(chunk_index + 1)
                     .is_some_and(|next| next.starts_with("<item>"))
             {
                 Some(StackValue::Array(Vec::new()))
-            } else if schema_has_type(child_schema.as_ref(), "object") {
-                Some(StackValue::Object(Map::new()))
             } else {
                 None
             };
+            // Whitespace before a child tag is formatting; before `</tag>` (or at the end of a
+            // truncated value) it is the leaf value.
+            let closes_leaf = chunks
+                .get(chunk_index + 1)
+                .is_none_or(|next| next.starts_with("</"));
             stack.push(StackItem {
                 tag: Some(tag),
                 value: child_value,
-                texts: if trailing_text.is_empty() {
+                texts: if trailing_text.is_empty()
+                    || (trailing_text.trim().is_empty() && !closes_leaf)
+                {
                     Vec::new()
                 } else {
                     vec![trailing_text.to_string()]
                 },
                 schema: child_schema,
+                root_schema,
             });
-        } else if !chunk.is_empty() {
+        } else if !chunk.trim().is_empty() {
             stack
                 .last_mut()
                 .expect("stack has current item")
@@ -423,18 +450,21 @@ enum StackValue {
 }
 
 #[derive(Debug)]
-struct StackItem {
+struct StackItem<'a> {
     tag: Option<String>,
     value: Option<StackValue>,
     texts: Vec<String>,
-    schema: Option<Value>,
+    schema: Option<&'a Value>,
+    root_schema: &'a Value,
 }
 
-impl StackItem {
+impl<'a> StackItem<'a> {
     // Converts a stack node into the JSON value it represents.
     fn into_value(self) -> Value {
         match self.value {
-            None => convert_scalar_value(self.texts.join("").as_str(), self.schema.as_ref()),
+            None => {
+                convert_scalar_value(self.texts.join("").as_str(), self.schema, self.root_schema)
+            }
             Some(StackValue::Object(mut map)) => {
                 if !self.texts.is_empty() {
                     let mut text_key = "$text".to_string();
@@ -467,85 +497,71 @@ impl StackItem {
     // Adds text to the current node, coercing array items through item schema when available.
     fn append_text(&mut self, text: &str) {
         if let Some(StackValue::Array(values)) = self.value.as_mut() {
-            let item_schema = schema_array_item(self.schema.as_ref());
-            values.push(convert_scalar_value(text, item_schema.as_ref()));
+            let item_schema = SchemaWalker::new(self.root_schema).array_item(self.schema);
+            values.push(convert_scalar_value(text, item_schema, self.root_schema));
         } else {
             self.texts.push(text.to_string());
         }
     }
 
     // Finds the schema that should be used for a nested child tag.
-    fn schema_for_child(&self, tag: &str) -> Option<Value> {
+    fn schema_for_child(&self, tag: &str) -> Option<&'a Value> {
+        let mut schemas = SchemaWalker::new(self.root_schema);
         if tag == "item"
-            && let Some(item_schema) = schema_array_item(self.schema.as_ref())
+            && let Some(item_schema) = schemas.array_item(self.schema)
         {
             return Some(item_schema);
         }
 
-        let schema = self.schema.as_ref()?;
-        if let Some(child_schema) = schema
-            .get("properties")
-            .and_then(|properties| properties.get(tag))
-        {
-            return Some(child_schema.clone());
-        }
-
-        schema
-            .get("additionalProperties")
-            .filter(|additional| additional.is_object())
-            .cloned()
+        self.schema
+            .and_then(|schema| schemas.object_child(schema, tag))
     }
 }
 
 // Looks up the selected tool's parameter schema so parsed strings can be type-coerced.
-fn get_arguments_config(func_name: &str, tools: Option<&[ToolDefinition]>) -> Map<String, Value> {
-    let Some(tools) = tools else {
-        return Map::new();
-    };
-
-    for tool in tools {
-        if tool.name == func_name {
-            let Some(params) = &tool.parameters else {
-                return Map::new();
-            };
-            if let Some(properties) = params.get("properties").and_then(Value::as_object) {
-                return properties.clone();
-            }
-            if let Some(params_obj) = params.as_object() {
-                return params_obj.clone();
-            }
-            return Map::new();
-        }
+fn get_arguments_config<'a>(
+    func_name: &str,
+    tools: Option<&'a [ToolDefinition]>,
+) -> Option<&'a Value> {
+    let tools = tools?;
+    if let Some(tool) = tools.iter().find(|tool| tool.name == func_name) {
+        return tool.parameters.as_ref();
     }
-
     tracing::warn!(
         tool_name_len = func_name.len(),
         "Tool is not defined in the tools list."
     );
-    Map::new()
+    None
 }
 
 // Converts a scalar XML text value into the schema-expected JSON type when possible.
-fn convert_scalar_value(raw: &str, schema: Option<&Value>) -> Value {
+fn convert_scalar_value(raw: &str, schema: Option<&Value>, root_schema: &Value) -> Value {
+    let mut schemas = SchemaWalker::new(root_schema);
     let value = html_unescape(raw);
     let trimmed = value.trim();
-    if trimmed.eq_ignore_ascii_case("null") {
-        return Value::Null;
-    }
 
+    // Without a schema, preserve the literal text instead of inventing a type.
     let Some(schema) = schema else {
         return Value::String(value);
     };
 
-    if schema_has_type(Some(schema), "string") || schema_has_type(Some(schema), "enum") {
+    if trimmed.eq_ignore_ascii_case("null") {
+        return if schemas.permits_null(schema) {
+            Value::Null
+        } else {
+            Value::String(value)
+        };
+    }
+
+    if schemas.has_type(Some(schema), "string") || schemas.has_type(Some(schema), "enum") {
         return Value::String(value);
     }
-    if schema_has_type(Some(schema), "integer") {
+    if schemas.has_type(Some(schema), "integer") {
         return coerce_integer_literal(trimmed)
             .and_then(|parsed| serde_json::to_value(parsed).ok())
             .unwrap_or(Value::String(value));
     }
-    if schema_has_type(Some(schema), "number") {
+    if schemas.has_type(Some(schema), "number") {
         if let Some(parsed) = coerce_integer_literal(trimmed)
             && let Ok(json) = serde_json::to_value(parsed)
         {
@@ -563,7 +579,7 @@ fn convert_scalar_value(raw: &str, schema: Option<&Value>) -> Value {
         }
         return Value::String(value);
     }
-    if schema_has_type(Some(schema), "boolean") {
+    if schemas.has_type(Some(schema), "boolean") {
         return match trimmed.to_ascii_lowercase().as_str() {
             "true" => Value::Bool(true),
             "1" => Value::Bool(true),
@@ -572,7 +588,7 @@ fn convert_scalar_value(raw: &str, schema: Option<&Value>) -> Value {
             _ => Value::String(value),
         };
     }
-    if schema_has_type(Some(schema), "object") {
+    if schemas.has_type(Some(schema), "object") {
         if trimmed.is_empty() {
             return Value::Object(Map::new());
         }
@@ -580,7 +596,7 @@ fn convert_scalar_value(raw: &str, schema: Option<&Value>) -> Value {
             return json;
         }
     }
-    if schema_has_type(Some(schema), "array") {
+    if schemas.has_type(Some(schema), "array") {
         if trimmed.is_empty() {
             return Value::Array(Vec::new());
         }
@@ -592,52 +608,362 @@ fn convert_scalar_value(raw: &str, schema: Option<&Value>) -> Value {
     Value::String(value)
 }
 
-// Checks JSON Schema `type`, `anyOf`, and `oneOf` for a target primitive/container type.
-fn schema_has_type(schema: Option<&Value>, expected: &str) -> bool {
-    let Some(schema) = schema else {
-        return false;
-    };
-    if let Some(ty) = schema.get("type") {
-        if ty.as_str() == Some(expected) {
-            return true;
-        }
-        if let Some(types) = ty.as_array()
-            && types.iter().any(|ty| ty.as_str() == Some(expected))
-        {
-            return true;
-        }
-    }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(options) = schema.get(key).and_then(Value::as_array)
-            && options
-                .iter()
-                .any(|option| schema_has_type(Some(option), expected))
-        {
-            return true;
-        }
-    }
-    false
+// Bound graph traversal as well as recursion: shared references can expand
+// exponentially even when there are no cycles. Exhaustion preserves untyped output.
+const MAX_SCHEMA_WORK: usize = 1024;
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+// Each lookup tracks its own schema path: recursive schemas may be revisited
+// after consuming another XML child, but reference/composition cycles cannot loop.
+struct SchemaWalker<'a> {
+    root: &'a Value,
+    path: Vec<&'a Value>,
+    remaining_work: usize,
+    exhausted: bool,
 }
 
-// Finds the schema for array elements, including schemas wrapped in `anyOf` or `oneOf`.
-fn schema_array_item(schema: Option<&Value>) -> Option<Value> {
-    schema
-        .and_then(|schema| schema.get("items"))
-        .cloned()
-        .or_else(|| {
-            schema.and_then(|schema| {
-                for key in ["anyOf", "oneOf"] {
-                    if let Some(options) = schema.get(key).and_then(Value::as_array) {
-                        for option in options {
-                            if let Some(items) = option.get("items") {
-                                return Some(items.clone());
+impl<'a> SchemaWalker<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            root,
+            path: Vec::new(),
+            remaining_work: MAX_SCHEMA_WORK,
+            exhausted: false,
+        }
+    }
+
+    fn spend_work(&mut self) -> bool {
+        if self.exhausted || self.remaining_work == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining_work -= 1;
+        true
+    }
+
+    // Leave unknown references and cycles untouched; do not discard sibling constraints.
+    fn resolve_ref(&mut self, schema: &'a Value) -> Option<&'a Value> {
+        let mut current = schema;
+        let mut visited = Vec::new();
+        while let Some(reference) = current.get("$ref").and_then(Value::as_str) {
+            if !self.spend_work() {
+                return None;
+            }
+            if current.as_object().is_some_and(|object| {
+                object.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "$ref" | "title" | "description" | "default" | "examples" | "$comment"
+                    )
+                })
+            }) || visited.contains(&reference)
+            {
+                return Some(schema);
+            }
+            let Some(fragment) = reference.strip_prefix('#') else {
+                return Some(schema);
+            };
+            let Some(pointer) = percent_decode_utf8(fragment) else {
+                return Some(schema);
+            };
+            let Some(target) = self.root.pointer(&pointer) else {
+                return Some(schema);
+            };
+            visited.push(reference);
+            current = target;
+        }
+        Some(current)
+    }
+
+    fn with_schema<T: Copy>(
+        &mut self,
+        schema: &'a Value,
+        fallback: T,
+        query: impl FnOnce(&mut Self, &'a Value) -> T,
+    ) -> T {
+        if !self.spend_work() || self.path.len() >= MAX_SCHEMA_DEPTH {
+            self.exhausted = true;
+            return fallback;
+        }
+        let Some(schema) = self.resolve_ref(schema) else {
+            return fallback;
+        };
+        if self.path.iter().any(|seen| std::ptr::eq(*seen, schema)) {
+            return fallback;
+        }
+        self.path.push(schema);
+        let result = query(self, schema);
+        self.path.pop();
+        if self.exhausted { fallback } else { result }
+    }
+
+    // Unknown constraints remain possible, preserving object-union ambiguity.
+    fn may_describe_object(&mut self, schema: &'a Value) -> bool {
+        self.with_schema(schema, true, |walker, schema| {
+            if schema == &Value::Bool(false) {
+                return false;
+            }
+            if let Some(ty) = schema.get("type") {
+                let object = ty.as_str() == Some("object")
+                    || ty
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|ty| ty == "object"));
+                if !object {
+                    return false;
+                }
+            }
+            if schema.get("const").is_some_and(|value| !value.is_object())
+                || schema
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| !values.iter().any(Value::is_object))
+            {
+                return false;
+            }
+            for keyword in ["allOf", "anyOf", "oneOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    let possible = if keyword == "allOf" {
+                        branches
+                            .iter()
+                            .all(|branch| walker.may_describe_object(branch))
+                    } else {
+                        branches
+                            .iter()
+                            .any(|branch| walker.may_describe_object(branch))
+                    };
+                    if !possible {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    }
+
+    // Tool parameters may be declared at the root, under allOf, or under anyOf/oneOf
+    // variants. Root and allOf declarations always apply, so they win over variant
+    // declarations; a parameter declared only by several variants is typed by their union.
+    // Variants that omit the parameter add nothing: a value typed by the declaring variants
+    // stays valid in a variant whose additional properties are unconstrained. A variant whose
+    // declarations must hold together (several through allOf, or one beside a nested
+    // anyOf/oneOf that also declares it) would need their conjunction, so the variants are not
+    // used and the parameter keeps its untyped fallback.
+    fn parameter_schemas(&mut self, tag: &str) -> (Vec<&'a Value>, Vec<&'a Value>) {
+        let mut required = Vec::new();
+        let mut alternatives = Vec::new();
+        let mut conjunctive_variant = false;
+        self.collect_parameter_schemas(
+            self.root,
+            tag,
+            &mut required,
+            &mut alternatives,
+            &mut conjunctive_variant,
+            &mut false,
+        );
+        if self.exhausted {
+            (Vec::new(), Vec::new())
+        } else if conjunctive_variant {
+            (required, Vec::new())
+        } else {
+            (required, alternatives)
+        }
+    }
+
+    // `declared` collects the declarations that apply together: the root and allOf members
+    // extend it, while each anyOf/oneOf branch starts its own variant. `nested` records that a
+    // variant below this group declared the parameter.
+    fn collect_parameter_schemas(
+        &mut self,
+        schema: &'a Value,
+        tag: &str,
+        declared: &mut Vec<&'a Value>,
+        alternatives: &mut Vec<&'a Value>,
+        conjunctive_variant: &mut bool,
+        nested: &mut bool,
+    ) {
+        self.with_schema(schema, (), |walker, schema| {
+            if let Some(child) = schema.get("properties").and_then(|props| props.get(tag))
+                && !declared.contains(&child)
+            {
+                declared.push(child);
+            }
+            for keyword in ["allOf", "anyOf", "oneOf"] {
+                let Some(branches) = schema.get(keyword).and_then(Value::as_array) else {
+                    continue;
+                };
+                for branch in branches {
+                    if keyword == "allOf" {
+                        walker.collect_parameter_schemas(
+                            branch,
+                            tag,
+                            declared,
+                            alternatives,
+                            conjunctive_variant,
+                            nested,
+                        );
+                        continue;
+                    }
+                    let mut variant = Vec::new();
+                    let mut variant_nested = false;
+                    walker.collect_parameter_schemas(
+                        branch,
+                        tag,
+                        &mut variant,
+                        alternatives,
+                        conjunctive_variant,
+                        &mut variant_nested,
+                    );
+                    *nested |= variant_nested || !variant.is_empty();
+                    match variant.as_slice() {
+                        [] => {}
+                        [child] if !variant_nested => {
+                            if !alternatives.contains(child) {
+                                alternatives.push(child);
                             }
+                        }
+                        _ => *conjunctive_variant = true,
+                    }
+                }
+            }
+        })
+    }
+
+    // Nested XML identifies an object, but does not choose among object variants.
+    fn object_child(&mut self, schema: &'a Value, tag: &str) -> Option<&'a Value> {
+        self.with_schema(schema, None, |walker, schema| {
+            if let Some(child) = schema.get("properties").and_then(|props| props.get(tag)) {
+                return Some(child);
+            }
+            if let Some(additional) = schema
+                .get("additionalProperties")
+                .filter(|value| value.is_object())
+            {
+                return Some(additional);
+            }
+            let branches = match (schema.get("anyOf"), schema.get("oneOf")) {
+                (Some(branches), None) | (None, Some(branches)) => branches.as_array()?,
+                _ => return None,
+            };
+            let mut objects = branches
+                .iter()
+                .filter(|branch| walker.may_describe_object(branch));
+            let object = objects.next()?;
+            if objects.next().is_some() {
+                return None;
+            }
+            walker.object_child(object, tag)
+        })
+    }
+
+    fn permits_null(&mut self, schema: &'a Value) -> bool {
+        let permitted = self.with_schema(schema, true, |walker, schema| {
+            if let Some(allowed) = schema.as_bool() {
+                return allowed;
+            }
+            if let Some(ty) = schema.get("type") {
+                let nullable = schema.get("nullable").and_then(Value::as_bool) == Some(true);
+                if !nullable
+                    && ty.as_str() != Some("null")
+                    && !ty
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|ty| ty == "null"))
+                {
+                    return false;
+                }
+            }
+            if schema.get("const").is_some_and(|value| !value.is_null())
+                || schema
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| !values.iter().any(Value::is_null))
+            {
+                return false;
+            }
+            for keyword in ["allOf", "anyOf", "oneOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    let matches = branches
+                        .iter()
+                        .filter(|branch| walker.permits_null(branch))
+                        .count();
+                    if !match keyword {
+                        "allOf" => matches == branches.len(),
+                        "anyOf" => matches > 0,
+                        _ => matches == 1,
+                    } {
+                        return false;
+                    }
+                }
+            }
+            !schema
+                .get("not")
+                .is_some_and(|schema| walker.permits_null(schema))
+        });
+        permitted && !self.exhausted
+    }
+
+    fn has_type(&mut self, schema: Option<&'a Value>, expected: &str) -> bool {
+        let Some(schema) = schema else {
+            return false;
+        };
+        self.with_schema(schema, false, |walker, schema| {
+            if let Some(ty) = schema.get("type")
+                && (ty.as_str() == Some(expected)
+                    || ty
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|ty| ty.as_str() == Some(expected))))
+            {
+                return true;
+            }
+            for key in ["anyOf", "oneOf"] {
+                if let Some(options) = schema.get(key).and_then(Value::as_array)
+                    && options
+                        .iter()
+                        .any(|option| walker.has_type(Some(option), expected))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    fn array_item(&mut self, schema: Option<&'a Value>) -> Option<&'a Value> {
+        self.with_schema(schema?, None, |walker, schema| {
+            if let Some(items) = schema.get("items") {
+                return Some(items);
+            }
+            for key in ["anyOf", "oneOf"] {
+                if let Some(options) = schema.get(key).and_then(Value::as_array) {
+                    for option in options {
+                        if let Some(items) = walker.array_item(Some(option)) {
+                            return Some(items);
                         }
                     }
                 }
-                None
-            })
+            }
+            None
         })
+    }
+}
+
+// Decodes RFC 3986 percent-encoding in a JSON Pointer fragment, rejecting invalid
+// escapes and non-UTF-8 byte sequences.
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // Decodes common XML/HTML entities so tool arguments receive the intended literal text.
@@ -654,6 +980,33 @@ fn html_unescape(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unquoted_invoke_names_reject_escaped_quotation() {
+        for attrs in [
+            r#"name=\"lookup\""#,
+            r#"name=\'lookup\'"#,
+            r#"name=lookup"bad"#,
+            "name=lookup'bad",
+        ] {
+            assert_eq!(parse_invoke_name(attrs), None, "{attrs}");
+        }
+        for attrs in [
+            r#"name="外部.lookup-v2""#,
+            r#"name='外部.lookup-v2'"#,
+            "name=外部.lookup-v2",
+        ] {
+            assert_eq!(
+                parse_invoke_name(attrs).as_deref(),
+                Some("外部.lookup-v2"),
+                "{attrs}"
+            );
+        }
+        assert_eq!(
+            parse_invoke_name(r#"name="it's.valid""#).as_deref(),
+            Some("it's.valid")
+        );
+    }
+
     fn recovery_config() -> MiniMaxM3ParserConfig {
         MiniMaxM3ParserConfig {
             allow_eof_recovery: true,
@@ -666,6 +1019,34 @@ mod tests {
             call.function.name.clone(),
             serde_json::from_str(&call.function.arguments).expect("valid JSON arguments"),
         )
+    }
+
+    #[test]
+    fn literal_grep_pattern_null_stays_string_while_nullable_fields_become_null() {
+        let tools = vec![ToolDefinition {
+            name: "grep".into(),
+            parameters: Some(serde_json::json!({
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                }
+            })),
+            strict: Some(true),
+        }];
+        let input = concat!(
+            "]<]minimax[>[<tool_call>",
+            "]<]minimax[>[<invoke name=\"grep\">",
+            "]<]minimax[>[<pattern>null]<]minimax[>[</pattern>",
+            "]<]minimax[>[<path>null]<]minimax[>[</path>",
+            "]<]minimax[>[</invoke>",
+            "]<]minimax[>[</tool_call>"
+        );
+        let (calls, _) =
+            try_tool_call_parse_minimax_m3(input, &MiniMaxM3ParserConfig::default(), Some(&tools))
+                .unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = call_name_and_args(&calls[0]);
+        assert_eq!(args, serde_json::json!({"pattern": "null", "path": null}));
     }
 
     #[test]
@@ -781,5 +1162,883 @@ NS|</tool_call>"#;
         assert_eq!(name, "create_order");
         assert_eq!(args["shipping"]["city"], "Singapore");
         assert_eq!(args["shipping"]["zip"], 18956);
+    }
+
+    #[test]
+    fn declared_array_type_wins_over_a_misplaced_enum() {
+        // v1 already ignores the enum here; this guards it against drifting to v2's old intersection.
+        let tok = "]<]minimax[>[";
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            parameters: Some(serde_json::json!({"type": "object", "properties": {
+                "metrics": {
+                    "type": "array", "items": {"type": "string"},
+                    "enum": ["temperature", "humidity", "co2"]
+                }
+            }})),
+            strict: None,
+        }];
+        let input = format!(
+            "{tok}<tool_call>{tok}<invoke name=\"read\">{tok}<metrics>\
+             {tok}<item>temperature{tok}</item>{tok}<item>humidity{tok}</item>{tok}</metrics>\
+             {tok}</invoke>{tok}</tool_call>"
+        );
+        let (calls, _) =
+            try_tool_call_parse_minimax_m3(&input, &MiniMaxM3ParserConfig::default(), Some(&tools))
+                .unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = call_name_and_args(&calls[0]);
+        assert_eq!(
+            args,
+            serde_json::json!({"metrics": ["temperature", "humidity"]})
+        );
+    }
+
+    #[test]
+    fn pretty_printed_nested_array_has_no_spurious_whitespace_item() {
+        let tok = "]<]minimax[>[";
+        let tools = vec![ToolDefinition {
+            name: "view".into(),
+            parameters: Some(serde_json::json!({"type": "object", "properties": {
+                "view_range": {"type": "array", "items": {"type": "integer"}}
+            }})),
+            strict: None,
+        }];
+        let input = format!(
+            "{tok}<tool_call>\n{tok}<invoke name=\"view\">{tok}<view_range>\n\
+             {tok}<item>1{tok}</item>\n{tok}<item>50{tok}</item>\n{tok}</view_range>\
+             {tok}</invoke>\n{tok}</tool_call>"
+        );
+        let (calls, _) =
+            try_tool_call_parse_minimax_m3(&input, &MiniMaxM3ParserConfig::default(), Some(&tools))
+                .unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = call_name_and_args(&calls[0]);
+        assert_eq!(args, serde_json::json!({"view_range": [1, 50]}));
+    }
+
+    #[test]
+    fn pretty_printed_nested_object_has_no_spurious_whitespace_text() {
+        let tok = "]<]minimax[>[";
+        let schema = serde_json::json!({"type": "object", "properties": {
+            "depth": {"type": "integer"},
+            "filter": {"type": "object", "properties": {"name": {"type": "string"}}}
+        }});
+        let raw = format!(
+            "\n  {tok}<depth>2{tok}</depth>\n  {tok}<filter>\n    \
+             {tok}<name>src{tok}</name>\n  {tok}</filter>\n"
+        );
+        assert_eq!(
+            parse_nested_minimax_xml(
+                &raw,
+                Some(&schema),
+                &schema,
+                &MiniMaxM3ParserConfig::default()
+            ),
+            serde_json::json!({"depth": 2, "filter": {"name": "src"}})
+        );
+    }
+
+    #[test]
+    fn pretty_printed_nested_string_leaves_keep_whitespace() {
+        let tok = "]<]minimax[>[";
+        let schema = serde_json::json!({"type": "object", "properties": {
+            "name": {"type": "string"},
+            "sep": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}}
+        }});
+        // Whitespace-only leaves are values: the template emits `<sep>  </sep>` verbatim.
+        let raw = format!(
+            "\n{tok}<name>  src  {tok}</name>\n{tok}<sep>  {tok}</sep>\n{tok}<tags>\n\
+             {tok}<item> a b {tok}</item>\n{tok}<item>\tc\n{tok}</item>\n\
+             {tok}<item>\n{tok}</item>\n{tok}</tags>\n"
+        );
+        assert_eq!(
+            parse_nested_minimax_xml(
+                &raw,
+                Some(&schema),
+                &schema,
+                &MiniMaxM3ParserConfig::default()
+            ),
+            serde_json::json!({"name": "  src  ", "sep": "  ", "tags": [" a b ", "\tc\n", "\n"]})
+        );
+        // A truncated value that ends after a start tag keeps that whitespace as the leaf.
+        let config = MiniMaxM3ParserConfig::default();
+        let raw = format!("{tok}<sep>  ");
+        assert_eq!(
+            parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+            serde_json::json!({"sep": "  "})
+        );
+    }
+
+    #[test]
+    fn null_coercion_respects_full_schema_constraints() {
+        for (label, schema, expected) in [
+            (
+                "7-4",
+                serde_json::json!({"type": ["string", "null"]}),
+                serde_json::json!(null),
+            ),
+            (
+                "7-4.anyof",
+                serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+                serde_json::json!(null),
+            ),
+            (
+                "7-4.oneof",
+                serde_json::json!({"oneOf": [{"type": "string"}, {"type": "null"}]}),
+                serde_json::json!(null),
+            ),
+            (
+                "7-4.nullable",
+                serde_json::json!({"type": "string", "nullable": true}),
+                serde_json::json!(null),
+            ),
+            (
+                "7-4.const",
+                serde_json::json!({"anyOf": [{"const": null}, {"type": "string"}]}),
+                serde_json::json!(null),
+            ),
+            (
+                "7-5",
+                serde_json::json!({"type": "string"}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.union",
+                serde_json::json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.sibling_anyof",
+                serde_json::json!({"type": "string", "anyOf": [{"type": "string"}, {"type": "null"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.sibling_oneof",
+                serde_json::json!({"type": ["string", "null"], "oneOf": [{"type": "string"}, {"type": "integer"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.untyped_branch",
+                serde_json::json!({"type": "string", "anyOf": [{"minLength": 1}, {"type": "null"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.const",
+                serde_json::json!({"anyOf": [{"const": "null"}, {"type": "integer"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "7-5.enum",
+                serde_json::json!({"type": "string", "enum": ["null", null]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "allof_string",
+                serde_json::json!({"allOf": [{"type": ["string", "null"]}, {"type": "string"}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "const_string",
+                serde_json::json!({"const": "null"}),
+                serde_json::json!("null"),
+            ),
+            (
+                "enum_string",
+                serde_json::json!({"enum": ["null"]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "const_null",
+                serde_json::json!({"const": null}),
+                serde_json::json!(null),
+            ),
+            (
+                "enum_null",
+                serde_json::json!({"enum": [null]}),
+                serde_json::json!(null),
+            ),
+            (
+                "const_intersection",
+                serde_json::json!({"type": ["string", "null"], "const": "null"}),
+                serde_json::json!("null"),
+            ),
+            (
+                "oneof_overlap",
+                serde_json::json!({"oneOf": [{"type": "null"}, {}]}),
+                serde_json::json!("null"),
+            ),
+            (
+                "not_null",
+                serde_json::json!({"type": ["string", "null"], "not": {"type": "null"}}),
+                serde_json::json!("null"),
+            ),
+        ] {
+            let tools = vec![ToolDefinition {
+                name: "get_weather".into(),
+                parameters: Some(serde_json::json!({"type":"object","properties":{"city":schema}})),
+                strict: None,
+            }];
+            let wire = "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>null]<]minimax[>[</city>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>";
+            let (calls, _) = try_tool_call_parse_minimax_m3(
+                wire,
+                &MiniMaxM3ParserConfig::default(),
+                Some(&tools),
+            )
+            .unwrap();
+            assert_eq!(calls.len(), 1, "{label}");
+            let args: serde_json::Value =
+                serde_json::from_str(&calls[0].function.arguments).unwrap();
+            assert_eq!(args["city"], expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn nested_union_child_values_preserve_scalar_and_object_shapes() {
+        let tok = "]<]minimax[>[";
+        let config = MiniMaxM3ParserConfig::default();
+        for union in ["anyOf", "oneOf"] {
+            let schema = serde_json::json!({union: [
+                {"type": "object", "properties": {
+                    "mode": {"anyOf": [{"type": "string"}, {"type": "object"}]},
+                    "after": {"type": ["object", "null"]},
+                    "config": {"type": "object", "properties": {"enabled": {"type": "boolean"}}}
+                }},
+                {"type": "null"}
+            ]});
+            let raw = format!(
+                "{tok}<mode>one{tok}</mode>{tok}<after>null{tok}</after>\
+                 {tok}<config>{tok}<enabled>true{tok}</enabled>{tok}</config>"
+            );
+            assert_eq!(
+                parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+                serde_json::json!({"mode": "one", "after": null, "config": {"enabled": true}}),
+                "{union}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_union_object_types_and_ambiguity() {
+        let tok = "]<]minimax[>[";
+        let config = MiniMaxM3ParserConfig::default();
+        // MOD2-167: nullable pagination and the object branch of the stress schema.
+        for union in ["anyOf", "oneOf"] {
+            let schema = serde_json::json!({union: [
+                {"type":"object","properties":{"page":{"type":"integer","minimum":1},"per_page":{"type":"integer","minimum":1,"maximum":100}}},
+                {"type":"null"}
+            ]});
+            let raw = format!("{tok}<page>2{tok}</page>{tok}<per_page>25{tok}</per_page>");
+            assert_eq!(
+                parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+                serde_json::json!({"page":2,"per_page":25})
+            );
+            let object = serde_json::json!({"type":"object","properties":{"enabled":{"type":"boolean"},"mode":{"type":"string","enum":["one","two","three","four"]}},"required":["enabled"]});
+            let schema = serde_json::json!({union:[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":20},object]});
+            let raw = format!("{tok}<enabled>true{tok}</enabled>{tok}<mode>one{tok}</mode>");
+            assert_eq!(
+                parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+                serde_json::json!({"enabled":true,"mode":"one"})
+            );
+            // Literal-only and composed non-object branches cannot make the object ambiguous.
+            for alternative in [
+                serde_json::json!({"enum": [null]}),
+                serde_json::json!({"const": null}),
+                serde_json::json!({"enum": [null, "text", 2, []]}),
+                serde_json::json!({"type": ["object", "null"], "const": null}),
+                serde_json::json!({"allOf": [{"enum": [null]}, {}]}),
+                serde_json::json!({"anyOf": [{"const": null}, {"type": "string"}]}),
+                serde_json::json!(false),
+            ] {
+                let schema = serde_json::json!({union: [
+                    {"type":"object","properties":{"page":{"type":"integer"}}}, alternative
+                ]});
+                let raw = format!("{tok}<page>2{tok}</page>");
+                assert_eq!(
+                    parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+                    serde_json::json!({"page":2}),
+                    "{union}: {alternative}"
+                );
+            }
+            for alternative in [
+                serde_json::json!({"type":"object"}),
+                serde_json::json!({"enum":[null, {"value":"2"}]}),
+                serde_json::json!({"const":{"value":"2"}}),
+                serde_json::json!(true),
+                serde_json::json!({}),
+                serde_json::json!({"type":"object","properties":{"value":{"type":"string"}}}),
+            ] {
+                let schema = serde_json::json!({union:[{"type":"object","properties":{"value":{"type":"integer"}}}, alternative]});
+                let raw = format!("{tok}<value>2{tok}</value>");
+                assert_eq!(
+                    parse_nested_minimax_xml(&raw, Some(&schema), &schema, &config),
+                    serde_json::json!({"value":"2"})
+                );
+            }
+        }
+    }
+
+    fn parse_with_parameters(parameters: Value, raw: &str) -> Value {
+        let tools = vec![ToolDefinition {
+            name: "f".into(),
+            parameters: Some(parameters),
+            strict: None,
+        }];
+        let parsed =
+            parse_parameters("f", raw, &MiniMaxM3ParserConfig::default(), Some(&tools)).unwrap();
+        Value::Object(parsed)
+    }
+
+    #[test]
+    fn top_level_composed_parameters_keep_declared_types() {
+        let tok = "]<]minimax[>[";
+        let raw = format!(
+            "{tok}<number>42{tok}</number>{tok}<ratio>0.5{tok}</ratio>\
+             {tok}<flag>true{tok}</flag>{tok}<ids>[1, 2]{tok}</ids>\
+             {tok}<name>42{tok}</name>{tok}<extra>7{tok}</extra>"
+        );
+        for union in ["oneOf", "anyOf", "allOf"] {
+            let parameters = serde_json::json!({"type": "object", union: [
+                {"properties": {
+                    "number": {"type": "integer"},
+                    "ratio": {"type": "number"},
+                    "flag": {"type": "boolean"},
+                    "ids": {"type": "array", "items": {"type": "integer"}}
+                }, "required": ["number"]},
+                {"properties": {"name": {"type": "string"}}, "required": ["name"]}
+            ]});
+            assert_eq!(
+                parse_with_parameters(parameters, &raw),
+                serde_json::json!({
+                    "number": 42, "ratio": 0.5, "flag": true, "ids": [1, 2],
+                    "name": "42", "extra": "7"
+                }),
+                "{union}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_one_of_branches_type_scalars_and_item_arrays() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({"type": "object", "oneOf": [
+            {"properties": {"number": {"type": "number"}}, "additionalProperties": false},
+            {"properties": {"stringList": {"type": "array", "items": {"type": "string"}}},
+             "additionalProperties": false},
+            {"properties": {"numberList": {"type": "array", "items": {"type": "number"}}},
+             "additionalProperties": false}
+        ]});
+        for (raw, expected) in [
+            (
+                format!("{tok}<number>42{tok}</number>"),
+                serde_json::json!({"number": 42}),
+            ),
+            (
+                format!(
+                    "{tok}<stringList>{tok}<item>12{tok}</item>{tok}<item>34{tok}</item>{tok}</stringList>"
+                ),
+                serde_json::json!({"stringList": ["12", "34"]}),
+            ),
+            (
+                format!(
+                    "{tok}<numberList>{tok}<item>12{tok}</item>{tok}<item>34{tok}</item>{tok}</numberList>"
+                ),
+                serde_json::json!({"numberList": [12, 34]}),
+            ),
+        ] {
+            assert_eq!(
+                parse_with_parameters(parameters.clone(), &raw),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_composed_parameters_follow_nesting_and_refs() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({
+            "$defs": {"Count": {"properties": {"count": {"type": "integer"}}}},
+            "properties": {"label": {"type": "string"}},
+            "allOf": [{"anyOf": [
+                {"$ref": "#/$defs/Count"},
+                {"properties": {"limits": {"type": "object", "properties": {
+                    "max": {"type": "integer"}
+                }}}}
+            ]}]
+        });
+        let raw = format!(
+            "{tok}<label>7{tok}</label>{tok}<count>3{tok}</count>\
+             {tok}<limits>{tok}<max>10{tok}</max>{tok}</limits>"
+        );
+        assert_eq!(
+            parse_with_parameters(parameters, &raw),
+            serde_json::json!({"label": "7", "count": 3, "limits": {"max": 10}})
+        );
+    }
+
+    #[test]
+    fn top_level_parameters_declared_by_several_variants_use_their_union() {
+        let tok = "]<]minimax[>[";
+        for (declarations, raw, expected) in [
+            (
+                [
+                    serde_json::json!({"type": "integer"}),
+                    serde_json::json!({"type": "boolean"}),
+                ],
+                "2",
+                serde_json::json!(2),
+            ),
+            (
+                [
+                    serde_json::json!({"type": "integer"}),
+                    serde_json::json!({"type": "string"}),
+                ],
+                "2",
+                serde_json::json!("2"),
+            ),
+            (
+                [
+                    serde_json::json!({"type": "integer"}),
+                    serde_json::json!({"type": "null"}),
+                ],
+                "null",
+                serde_json::json!(null),
+            ),
+            (
+                [
+                    serde_json::json!({"type": "integer"}),
+                    serde_json::json!({"type": "string"}),
+                ],
+                "null",
+                serde_json::json!("null"),
+            ),
+        ] {
+            let [first, second] = declarations;
+            let parameters = serde_json::json!({"oneOf": [
+                {"properties": {"value": first}},
+                {"properties": {"value": second}}
+            ]});
+            let raw_value = format!("{tok}<value>{raw}{tok}</value>");
+            assert_eq!(
+                parse_with_parameters(parameters.clone(), &raw_value),
+                serde_json::json!({"value": expected}),
+                "{parameters}: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_and_all_of_parameters_take_precedence_over_variants() {
+        let tok = "]<]minimax[>[";
+        let variants = serde_json::json!([
+            {"properties": {"value": {"type": "string"}}},
+            {"properties": {"other": {"type": "string"}}}
+        ]);
+        let declaration = serde_json::json!({"properties": {"value": {"type": "integer"}}});
+        let raw = format!("{tok}<value>2{tok}</value>");
+        for parameters in [
+            serde_json::json!({
+                "properties": {"value": {"type": "integer"}},
+                "oneOf": variants
+            }),
+            serde_json::json!({"allOf": [declaration], "anyOf": variants}),
+        ] {
+            assert_eq!(
+                parse_with_parameters(parameters.clone(), &raw),
+                serde_json::json!({"value": 2}),
+                "{parameters}"
+            );
+        }
+    }
+
+    #[test]
+    fn variants_omitting_a_parameter_keep_the_declared_type() {
+        let tok = "]<]minimax[>[";
+        let raw = format!("{tok}<kind>b{tok}</kind>{tok}<value>2{tok}</value>");
+        for omitting in [
+            serde_json::json!({"properties": {"kind": {"const": "b"}}}),
+            serde_json::json!({
+                "properties": {"kind": {"const": "b"}},
+                "additionalProperties": true
+            }),
+            serde_json::json!({
+                "properties": {"kind": {"const": "b"}},
+                "additionalProperties": false
+            }),
+        ] {
+            let parameters = serde_json::json!({"type": "object", "oneOf": [
+                {"properties": {"kind": {"const": "a"}, "value": {"type": "integer"}}},
+                omitting
+            ]});
+            assert_eq!(
+                parse_with_parameters(parameters.clone(), &raw),
+                serde_json::json!({"kind": "b", "value": 2}),
+                "{parameters}"
+            );
+        }
+    }
+
+    #[test]
+    fn variants_declaring_a_parameter_twice_keep_the_untyped_fallback() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({"oneOf": [
+            {"allOf": [
+                {"properties": {"value": {"type": ["integer", "null"]}}},
+                {"properties": {"value": {"type": "integer"}}}
+            ]},
+            {"properties": {"value": {"type": "string"}}}
+        ]});
+        let nested_conjunction = serde_json::json!({"oneOf": [
+            {"allOf": [
+                {"anyOf": [{"properties": {"value": {"type": ["integer", "null"]}}}]},
+                {"properties": {"value": {"type": "integer"}}}
+            ]},
+            {"properties": {"value": {"type": "string"}}}
+        ]});
+        for (parameters, raw, expected) in [
+            (&parameters, "null", "null"),
+            (&parameters, "2", "2"),
+            (&nested_conjunction, "null", "null"),
+        ] {
+            assert_eq!(
+                parse_with_parameters(
+                    parameters.clone(),
+                    &format!("{tok}<value>{raw}{tok}</value>")
+                ),
+                serde_json::json!({"value": expected}),
+                "{raw}"
+            );
+        }
+
+        let nested = serde_json::json!({"oneOf": [
+            {"anyOf": [
+                {"properties": {"value": {"type": "integer"}}},
+                {"properties": {"value": {"type": "boolean"}}}
+            ]},
+            {"properties": {"other": {"type": "string"}}}
+        ]});
+        assert_eq!(
+            parse_with_parameters(nested, &format!("{tok}<value>2{tok}</value>")),
+            serde_json::json!({"value": 2})
+        );
+    }
+
+    #[test]
+    fn plain_parameter_maps_without_properties_stay_supported() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({"count": {"type": "integer"}});
+        let raw = format!("{tok}<count>3{tok}</count>{tok}<other>4{tok}</other>");
+        assert_eq!(
+            parse_with_parameters(parameters, &raw),
+            serde_json::json!({"count": 3, "other": "4"})
+        );
+    }
+
+    #[test]
+    fn local_ref_object_argument_accepts_json_text() {
+        let parameters = serde_json::json!({
+            "$defs": {"Payload": {"type": "object"}},
+            "properties": {"data": {"$ref": "#/$defs/Payload"}}
+        });
+        let tools = vec![ToolDefinition {
+            name: "capture".into(),
+            parameters: Some(parameters),
+            strict: Some(true),
+        }];
+        let raw = "]<]minimax[>[<data>{\"input\":\"Alex\"}]<]minimax[>[</data>";
+        let actual = parse_parameters(
+            "capture",
+            raw,
+            &MiniMaxM3ParserConfig::default(),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(actual),
+            serde_json::json!({"data":{"input":"Alex"}})
+        );
+    }
+
+    #[test]
+    fn parameter_refs_handle_chains_escaped_names_and_unknown_targets() {
+        let root = serde_json::json!({"$defs":{
+            "alias":{"$ref":"#/$defs/a~1b~0c"},
+            "a/b~c":{"type":"object"},
+            "cycle":{"$ref":"#/$defs/cycle"},
+            "cycle_a":{"$ref":"#/$defs/cycle_b"},
+            "cycle_b":{"$ref":"#/$defs/cycle_a"},
+            "broken":{"$ref":"#/$defs/missing"},
+            "bad%":{"type":"integer"},
+            "bad%0":{"type":"integer"},
+            "bad%GG":{"type":"integer"}
+        }});
+        let chain = serde_json::json!({"$ref":"#/$defs/alias","description":"value"});
+        assert_eq!(
+            SchemaWalker::new(&root).resolve_ref(&chain).unwrap(),
+            &serde_json::json!({"type":"object"})
+        );
+        for schema in [
+            serde_json::json!({"$ref":"#/$defs/missing"}),
+            serde_json::json!({"$ref":"https://example.test/schema"}),
+            serde_json::json!({"$ref":"#/$defs/cycle"}),
+            serde_json::json!({"$ref":"#/$defs/cycle_a"}),
+            serde_json::json!({"$ref":"#/$defs/broken"}),
+            serde_json::json!({"$ref":"#/$defs/bad%"}),
+            serde_json::json!({"$ref":"#/$defs/bad%0"}),
+            serde_json::json!({"$ref":"#/$defs/bad%GG"}),
+            serde_json::json!({"$ref":"#/$defs/%FF"}),
+            serde_json::json!({"$ref":"#/$defs/alias","type":"string"}),
+        ] {
+            assert_eq!(
+                SchemaWalker::new(&root).resolve_ref(&schema).unwrap(),
+                &schema
+            );
+        }
+    }
+    #[test]
+    fn nested_parameter_refs_preserve_types() {
+        let parameters = serde_json::json!({
+            "$defs": {
+                "Count": {"type": "integer"},
+                "Enabled": {"type": "boolean"},
+                "Counts": {"type": "array", "items": {"$ref": "#/$defs/Count"}},
+                "Options": {"type": "object", "properties": {
+                    "count": {"$ref": "#/$defs/Count"},
+                    "enabled": {"$ref": "#/$defs/Enabled"},
+                    "counts": {"$ref": "#/$defs/Counts"}
+                }}
+            },
+            "properties": {"options": {"$ref": "#/$defs/Options"}}
+        });
+        let tools = vec![ToolDefinition {
+            name: "capture".into(),
+            parameters: Some(parameters),
+            strict: None,
+        }];
+        let tok = "]<]minimax[>[";
+        let raw = format!(
+            "{tok}<options>{tok}<count>2{tok}</count>{tok}<enabled>true{tok}</enabled>\
+             {tok}<counts>{tok}<item>3{tok}</item>{tok}</counts>{tok}</options>"
+        );
+        let actual = parse_parameters(
+            "capture",
+            &raw,
+            &MiniMaxM3ParserConfig::default(),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(actual),
+            serde_json::json!({
+                "options": {"count": 2, "enabled": true, "counts": [3]}
+            })
+        );
+    }
+
+    #[test]
+    fn parameter_refs_decode_uri_fragments_once() {
+        let root = serde_json::json!({"$defs": {
+            "postal code": {"type": "integer"},
+            "a/b~c": {"type": "boolean"},
+            "café": {"type": "string"},
+            "percent%20name": {"type": "array"}
+        }});
+        for (reference, expected) in [
+            ("#/$defs/postal%20code", "integer"),
+            ("#/$defs/a%7E1b%7e0c", "boolean"),
+            ("#/$defs/caf%C3%A9", "string"),
+            ("#/$defs/percent%2520name", "array"),
+        ] {
+            let schema = serde_json::json!({"$ref": reference});
+            assert_eq!(
+                SchemaWalker::new(&root).resolve_ref(&schema).unwrap(),
+                &serde_json::json!({"type": expected}),
+                "{reference}"
+            );
+        }
+    }
+    #[test]
+    fn parameter_refs_follow_array_additional_property_and_union_schemas() {
+        let definitions = serde_json::json!({
+            "Count": {"type": "integer"},
+            "Numbers": {"type": "array", "items": {"$ref": "#/$defs/Count"}},
+            "Page": {"type": "object", "properties": {"count": {"$ref": "#/$defs/Count"}}},
+            "Nothing": {"const": null}
+        });
+        let tok = "]<]minimax[>[";
+        let count = format!("{tok}<count>2{tok}</count>");
+        for (schema, body, expected) in [
+            (
+                serde_json::json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/Count"}}),
+                count.clone(),
+                serde_json::json!({"count": 2}),
+            ),
+            (
+                serde_json::json!({"type": "array", "items": {"$ref": "#/$defs/Page"}}),
+                format!("{tok}<item>{count}{tok}</item>"),
+                serde_json::json!([{"count": 2}]),
+            ),
+            (
+                serde_json::json!({"anyOf": [{"$ref": "#/$defs/Page"}, {"$ref": "#/$defs/Nothing"}]}),
+                count.clone(),
+                serde_json::json!({"count": 2}),
+            ),
+            (
+                serde_json::json!({"oneOf": [{"$ref": "#/$defs/Page"}, {"$ref": "#/$defs/Nothing"}]}),
+                count.clone(),
+                serde_json::json!({"count": 2}),
+            ),
+            (
+                serde_json::json!({"anyOf": [{"$ref": "#/$defs/Page"}, {"type": "object"}]}),
+                count,
+                serde_json::json!({"count": "2"}),
+            ),
+            (
+                serde_json::json!({"anyOf": [{"$ref": "#/$defs/Numbers"}, {"type": "null"}]}),
+                format!("{tok}<item>2{tok}</item>"),
+                serde_json::json!([2]),
+            ),
+            (
+                serde_json::json!({"oneOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]}),
+                "2".into(),
+                serde_json::json!(2),
+            ),
+            (
+                serde_json::json!({"$ref": "#/$defs/Count", "type": "string"}),
+                "2".into(),
+                serde_json::json!("2"),
+            ),
+        ] {
+            let tools = vec![ToolDefinition {
+                name: "capture".into(),
+                parameters: Some(
+                    serde_json::json!({"$defs": definitions, "properties": {"value": schema}}),
+                ),
+                strict: None,
+            }];
+            let raw = format!("{tok}<value>{body}{tok}</value>");
+            let actual = parse_parameters(
+                "capture",
+                &raw,
+                &MiniMaxM3ParserConfig::default(),
+                Some(&tools),
+            )
+            .unwrap();
+            assert_eq!(actual["value"], expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn parameter_refs_allow_finite_recursive_values_and_stop_composition_cycles() {
+        let tok = "]<]minimax[>[";
+        let parameters = serde_json::json!({
+            "$defs": {
+                "Node": {"type": "object", "properties": {
+                    "count": {"type": "integer"},
+                    "child": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}
+                }},
+                "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}]}
+            },
+            "properties": {"tree": {"$ref": "#/$defs/Node"}, "loop": {"$ref": "#/$defs/Loop"}}
+        });
+        let tools = vec![ToolDefinition {
+            name: "capture".into(),
+            parameters: Some(parameters),
+            strict: None,
+        }];
+        let raw = format!(
+            "{tok}<tree>{tok}<count>1{tok}</count>{tok}<child>{tok}<count>2{tok}</count>\
+             {tok}<child>{tok}<count>3{tok}</count>{tok}</child>{tok}</child>{tok}</tree>\
+             {tok}<loop>{tok}<count>4{tok}</count>{tok}</loop>"
+        );
+        let actual = parse_parameters(
+            "capture",
+            &raw,
+            &MiniMaxM3ParserConfig::default(),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(actual),
+            serde_json::json!({
+                "tree": {"count": 1, "child": {"count": 2, "child": {"count": 3}}},
+                "loop": {"count": "4"}
+            })
+        );
+        // A composed cycle may also occur while coercing a scalar, without any XML descent.
+        for keyword in ["allOf", "anyOf", "oneOf", "not"] {
+            let recursive = serde_json::json!({"$ref": "#/$defs/Loop"});
+            let cycle = if keyword == "not" {
+                recursive
+            } else {
+                serde_json::json!([recursive])
+            };
+            let root = serde_json::json!({"$defs": {"Loop": {keyword: cycle}}});
+            let schema = serde_json::json!({"$ref": "#/$defs/Loop"});
+            assert_eq!(
+                convert_scalar_value("2", Some(&schema), &root),
+                serde_json::json!("2")
+            );
+            let _ = convert_scalar_value("null", Some(&schema), &root);
+        }
+    }
+    #[test]
+    fn parameter_ref_expansion_is_bounded_and_preserves_uncertain_types() {
+        let mut definitions = Map::new();
+        definitions.insert("n0".into(), serde_json::json!({"type": "integer"}));
+        for index in 1..=20 {
+            let reference = serde_json::json!({"$ref": format!("#/$defs/n{}", index - 1)});
+            definitions.insert(
+                format!("n{index}"),
+                serde_json::json!({"anyOf": [reference, reference]}),
+            );
+        }
+        let root = serde_json::json!({"$defs": definitions});
+        let schema = serde_json::json!({"$ref": "#/$defs/n20"});
+        let mut walker = SchemaWalker::new(&root);
+        assert!(!walker.has_type(Some(&schema), "string"));
+        assert!(walker.exhausted);
+        assert_eq!(walker.remaining_work, 0);
+        // An inconclusive string lookup must not permit a later integer coercion.
+        assert!(!walker.has_type(Some(&schema), "integer"));
+        assert!(walker.may_describe_object(&schema));
+        assert!(walker.object_child(&schema, "count").is_none());
+        assert_eq!(
+            convert_scalar_value("2", Some(&schema), &root),
+            serde_json::json!("2")
+        );
+        assert_eq!(
+            convert_scalar_value("null", Some(&schema), &root),
+            serde_json::json!("null")
+        );
+    }
+
+    #[test]
+    fn parameter_ref_depth_and_chain_work_are_bounded() {
+        for (composed, length) in [(true, MAX_SCHEMA_DEPTH + 1), (false, MAX_SCHEMA_WORK + 1)] {
+            let mut definitions = Map::new();
+            definitions.insert("n0".into(), serde_json::json!({"type": "integer"}));
+            for index in 1..=length {
+                let reference = serde_json::json!({"$ref": format!("#/$defs/n{}", index - 1)});
+                let next = if composed {
+                    serde_json::json!({"anyOf": [reference]})
+                } else {
+                    reference
+                };
+                definitions.insert(format!("n{index}"), next);
+            }
+            let root = serde_json::json!({"$defs": definitions});
+            let schema = serde_json::json!({"$ref": format!("#/$defs/n{length}")});
+            let mut walker = SchemaWalker::new(&root);
+            assert!(!walker.has_type(Some(&schema), "integer"));
+            assert!(walker.exhausted, "composed: {composed}");
+            assert!(walker.path.is_empty());
+            assert_eq!(
+                convert_scalar_value("2", Some(&schema), &root),
+                serde_json::json!("2")
+            );
+        }
     }
 }
