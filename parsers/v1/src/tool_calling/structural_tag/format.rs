@@ -62,6 +62,8 @@ pub enum Format {
     Or(OrFormat),
     /// `{"type": "star", "content": ...}`
     Star(StarFormat),
+    /// `{"type": "plus", "content": ...}`
+    Plus(PlusFormat),
 }
 
 /// `tag` format: `begin + content + end`.
@@ -193,6 +195,10 @@ pub struct JsonSchemaFormat {
 
     /// Output style for generated arguments.
     pub style: JsonSchemaStyle,
+
+    /// Maximum whitespace characters per gap outside JSON strings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_whitespace_cnt: Option<usize>,
 }
 
 /// `any_tokens` format: match zero or more tokens, excluding specific ones.
@@ -234,6 +240,12 @@ pub struct OrFormat {
 /// Zero or more repetitions of a child format.
 #[derive(Debug, Clone, Serialize)]
 pub struct StarFormat {
+    pub content: Box<Format>,
+}
+
+/// One or more repetitions of a child format.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlusFormat {
     pub content: Box<Format>,
 }
 
@@ -314,6 +326,7 @@ mod tests {
         let format = JsonSchemaFormat {
             json_schema: json!(true),
             style: JsonSchemaStyle::Json,
+            max_whitespace_cnt: None,
         };
 
         let value = serde_json::to_value(&format).unwrap();
@@ -325,6 +338,7 @@ mod tests {
         let format = JsonSchemaFormat {
             json_schema: json!(true),
             style: JsonSchemaStyle::QwenXml,
+            max_whitespace_cnt: None,
         };
 
         let value = serde_json::to_value(&format).unwrap();

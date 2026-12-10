@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use super::builder::{ToolCallFormatBuildContext, resolve_tools_to_include};
 use super::format::{
     AnyTextFormat, ConstStringFormat, Format, JsonSchemaFormat, JsonSchemaStyle, OptionalFormat,
-    OrFormat, RegexFormat, SequenceFormat, StarFormat, StructuralTag, TagFormat,
+    OrFormat, PlusFormat, RegexFormat, SequenceFormat, StarFormat, StructuralTag, TagFormat,
     TagsWithSeparatorFormat,
 };
 use crate::tool_calling::ToolDefinition;
@@ -44,6 +44,12 @@ fn optional(content: Format) -> Format {
 
 fn star(content: Format) -> Format {
     Format::Star(StarFormat {
+        content: Box::new(content),
+    })
+}
+
+fn plus(content: Format) -> Format {
+    Format::Plus(PlusFormat {
         content: Box::new(content),
     })
 }
@@ -136,6 +142,7 @@ fn argument_tag(
         Format::JsonSchema(JsonSchemaFormat {
             json_schema: Value::Object(embedded),
             style: JsonSchemaStyle::Json,
+            max_whitespace_cnt: Some(1),
         })
     };
 
@@ -191,7 +198,16 @@ fn arguments_block(parameters: Option<&Value>) -> Format {
             )
         })
         .collect();
-    star(one_of(tags))
+    let inner = one_of(tags);
+    let has_required = parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| !required.is_empty());
+    if has_required {
+        plus(inner)
+    } else {
+        star(inner)
+    }
 }
 
 fn call_tag(tool: &ToolDefinition, strict_schema: bool) -> TagFormat {
@@ -208,7 +224,7 @@ fn call_tag(tool: &ToolDefinition, strict_schema: bool) -> TagFormat {
         content: Box::new(Format::Sequence(SequenceFormat {
             elements: vec![
                 Format::Regex(RegexFormat {
-                    pattern: "[0-9]+".to_string(),
+                    pattern: "[1-9][0-9]*".to_string(),
                 }),
                 Format::ConstString(ConstStringFormat {
                     value: format!("\"{SEP}"),
@@ -468,5 +484,38 @@ mod tests {
             value["format"]["elements"][2]["content"]["stop_after_first"],
             true
         );
+    }
+
+    #[test]
+    fn required_properties_use_plus_positive_index_and_bounded_whitespace() {
+        let tools = tools();
+        let choice = ToolChoice::Auto;
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let calls = value["format"]["elements"][2]["content"]["content"]["tags"]
+            .as_array()
+            .unwrap();
+
+        // get_weather has required=["city"] -> plus, positive 1-based index, max_whitespace_cnt=1
+        let weather_elems = calls[0]["content"]["elements"].as_array().unwrap();
+        assert_eq!(weather_elems[0]["pattern"], "[1-9][0-9]*");
+        assert_eq!(weather_elems[2]["type"], "plus");
+        let weather_args = weather_elems[2]["content"]["elements"].as_array().unwrap();
+        let json_schema_args: Vec<_> = weather_args
+            .iter()
+            .filter(|arg| arg["content"]["type"] == "json_schema")
+            .collect();
+        assert!(!json_schema_args.is_empty());
+        assert!(
+            json_schema_args
+                .iter()
+                .all(|arg| arg["content"]["max_whitespace_cnt"] == 1),
+            "every Kimi K3 json_schema argument must cap whitespace: {json_schema_args:?}"
+        );
+
+        // run_command has no required fields -> star
+        let cmd_elems = calls[1]["content"]["elements"].as_array().unwrap();
+        assert_eq!(cmd_elems[2]["type"], "star");
     }
 }
