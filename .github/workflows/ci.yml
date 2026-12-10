@@ -8,7 +8,14 @@ on:
     branches:
       - main
       - "pull-request/[0-9]+"
+  # Run CI on every PR regardless of base branch (main, candidate/*, etc.) so
+  # fork PRs cannot land without running workspace tests and clippy.
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -125,7 +132,7 @@ jobs:
           fetch-depth: 0
 
       - name: Configure GitHub Pages
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ github.repository == 'ai-dynamo/frontend-crates' && github.ref == 'refs/heads/main' }}
         id: pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
 
@@ -140,7 +147,7 @@ jobs:
           python3 -m venv /tmp/pvenv
           /tmp/pvenv/bin/pip install --quiet pyyaml jinja2 pytest
           render_args=()
-          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+          if [[ "$GITHUB_REPOSITORY" == "ai-dynamo/frontend-crates" && "$GITHUB_REF" == "refs/heads/main" ]]; then
             test -n "$PAGES_BASE_URL"
             render_args=(
               --github-repository "$GITHUB_REPOSITORY"
@@ -158,7 +165,7 @@ jobs:
           retention-days: 14
 
       - name: Prepare GitHub Pages artifact
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ github.repository == 'ai-dynamo/frontend-crates' && github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
           site="$RUNNER_TEMP/pages"
@@ -184,7 +191,7 @@ jobs:
           fi
 
       - name: Upload GitHub Pages artifact
-        if: ${{ github.ref == 'refs/heads/main' }}
+        if: ${{ github.repository == 'ai-dynamo/frontend-crates' && github.ref == 'refs/heads/main' }}
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: ${{ runner.temp }}/pages
@@ -202,7 +209,7 @@ jobs:
   deploy-pages:
     name: Deploy conformance matrix to GitHub Pages
     needs: conformance-table
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository == 'ai-dynamo/frontend-crates' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
