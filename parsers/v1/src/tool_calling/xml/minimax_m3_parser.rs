@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use uuid::Uuid;
 
 use super::super::ToolDefinition;
@@ -350,7 +351,7 @@ fn parse_nested_minimax_xml(
         } else {
             vec![leading_text.to_string()]
         },
-        schema,
+        schema: schema.map(Cow::Borrowed),
         root_schema,
     }];
 
@@ -385,7 +386,8 @@ fn parse_nested_minimax_xml(
                 .last()
                 .expect("stack has current item")
                 .schema_for_child(tag.as_str());
-            let child_value = if SchemaWalker::new(root_schema).has_type(child_schema, "array")
+            let child_value = if SchemaWalker::new(root_schema)
+                .has_type(child_schema.as_deref(), "array")
                 && chunks
                     .get(chunk_index + 1)
                     .is_some_and(|next| next.starts_with("<item>"))
@@ -458,7 +460,7 @@ struct StackItem<'a> {
     tag: Option<String>,
     value: Option<StackValue>,
     texts: Vec<String>,
-    schema: Option<&'a Value>,
+    schema: Option<Cow<'a, Value>>,
     root_schema: &'a Value,
 }
 
@@ -466,9 +468,11 @@ impl<'a> StackItem<'a> {
     // Converts a stack node into the JSON value it represents.
     fn into_value(self) -> Value {
         match self.value {
-            None => {
-                convert_scalar_value(self.texts.join("").as_str(), self.schema, self.root_schema)
-            }
+            None => convert_scalar_value(
+                self.texts.join("").as_str(),
+                self.schema.as_deref(),
+                self.root_schema,
+            ),
             Some(StackValue::Object(mut map)) => {
                 if !self.texts.is_empty() {
                     let mut text_key = "$text".to_string();
@@ -501,24 +505,44 @@ impl<'a> StackItem<'a> {
     // Adds text to the current node, coercing array items through item schema when available.
     fn append_text(&mut self, text: &str) {
         if let Some(StackValue::Array(values)) = self.value.as_mut() {
-            let item_schema = SchemaWalker::new(self.root_schema).array_item(self.schema);
-            values.push(convert_scalar_value(text, item_schema, self.root_schema));
+            let item_schema = self
+                .schema
+                .as_deref()
+                .and_then(|schema| SchemaWalker::new(self.root_schema).array_item_merged(schema));
+            values.push(convert_scalar_value(
+                text,
+                item_schema.as_deref(),
+                self.root_schema,
+            ));
         } else {
             self.texts.push(text.to_string());
         }
     }
 
     // Finds the schema that should be used for a nested child tag.
-    fn schema_for_child(&self, tag: &str) -> Option<&'a Value> {
-        let mut schemas = SchemaWalker::new(self.root_schema);
-        if tag == "item"
-            && let Some(item_schema) = schemas.array_item(self.schema)
-        {
-            return Some(item_schema);
+    fn schema_for_child(&self, tag: &str) -> Option<Cow<'a, Value>> {
+        match self.schema.as_ref()? {
+            Cow::Borrowed(schema) => {
+                let mut schemas = SchemaWalker::new(self.root_schema);
+                if tag == "item"
+                    && let Some(item_schema) = schemas.array_item_merged(schema)
+                {
+                    return Some(item_schema);
+                }
+                schemas.object_child_merged(schema, tag)
+            }
+            Cow::Owned(schema) => {
+                let mut schemas = SchemaWalker::new(self.root_schema);
+                if tag == "item"
+                    && let Some(item_schema) = schemas.array_item_merged(schema)
+                {
+                    return Some(Cow::Owned(item_schema.into_owned()));
+                }
+                schemas
+                    .object_child_merged(schema, tag)
+                    .map(|child| Cow::Owned(child.into_owned()))
+            }
         }
-
-        self.schema
-            .and_then(|schema| schemas.object_child(schema, tag))
     }
 }
 
@@ -561,9 +585,14 @@ fn convert_scalar_value(raw: &str, schema: Option<&Value>, root_schema: &Value) 
         return Value::String(value);
     }
     if schemas.has_type(Some(schema), "integer") {
-        return coerce_integer_literal(trimmed)
-            .and_then(|parsed| serde_json::to_value(parsed).ok())
-            .unwrap_or(Value::String(value));
+        if let Some(json) =
+            coerce_integer_literal(trimmed).and_then(|parsed| serde_json::to_value(parsed).ok())
+        {
+            return json;
+        }
+        if !schemas.has_type(Some(schema), "number") {
+            return Value::String(value);
+        }
     }
     if schemas.has_type(Some(schema), "number") {
         if let Some(parsed) = coerce_integer_literal(trimmed)
@@ -724,6 +753,11 @@ impl<'a> SchemaWalker<'a> {
             {
                 return false;
             }
+            if let Some(target) = walker.local_ref_target(schema)
+                && !walker.may_describe_object(target)
+            {
+                return false;
+            }
             for keyword in ["allOf", "anyOf", "oneOf"] {
                 if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
                     let possible = if keyword == "allOf" {
@@ -791,6 +825,16 @@ impl<'a> SchemaWalker<'a> {
             {
                 declared.push(child);
             }
+            if let Some(target) = walker.local_ref_target(schema) {
+                walker.collect_parameter_schemas(
+                    target,
+                    tag,
+                    declared,
+                    alternatives,
+                    conjunctive_variant,
+                    nested,
+                );
+            }
             for keyword in ["allOf", "anyOf", "oneOf"] {
                 let Some(branches) = schema.get(keyword).and_then(Value::as_array) else {
                     continue;
@@ -839,43 +883,86 @@ impl<'a> SchemaWalker<'a> {
         self.root.pointer(&pointer)
     }
 
-    // Nested XML identifies an object, but does not choose among object variants.
-    fn object_child(&mut self, schema: &'a Value, tag: &str) -> Option<&'a Value> {
-        self.with_schema(schema, None, |walker, schema| {
+    // Collects all conjunctive child schemas for `tag` across properties, `allOf`,
+    // and `$ref` siblings, falling back to `additionalProperties` or an unambiguous
+    // single-object `anyOf`/`oneOf` branch.
+    fn object_child_merged(&mut self, schema: &'a Value, tag: &str) -> Option<Cow<'a, Value>> {
+        let mut matches = Vec::new();
+        self.collect_object_children(schema, tag, &mut matches);
+        if self.exhausted {
+            return None;
+        }
+        match matches.as_slice() {
+            [] => None,
+            [single] => Some(Cow::Borrowed(*single)),
+            many => Some(Cow::Owned(serde_json::json!({ "allOf": many }))),
+        }
+    }
+
+    fn collect_object_children(
+        &mut self,
+        schema: &'a Value,
+        tag: &str,
+        out: &mut Vec<&'a Value>,
+    ) -> bool {
+        self.with_schema(schema, false, |walker, schema| {
+            let mut found = false;
             if let Some(child) = schema.get("properties").and_then(|props| props.get(tag)) {
-                return Some(child);
+                found = true;
+                if !out.contains(&child) {
+                    out.push(child);
+                }
             }
             if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
                 for branch in branches {
-                    if let Some(child) = walker.object_child(branch, tag) {
-                        return Some(child);
-                    }
+                    found |= walker.collect_object_children(branch, tag, out);
                 }
             }
-            if let Some(target) = walker.local_ref_target(schema)
-                && let Some(child) = walker.object_child(target, tag)
-            {
-                return Some(child);
+            if let Some(target) = walker.local_ref_target(schema) {
+                found |= walker.collect_object_children(target, tag, out);
+            }
+            if found {
+                return true;
             }
             if let Some(additional) = schema
                 .get("additionalProperties")
                 .filter(|value| value.is_object())
             {
-                return Some(additional);
+                if !out.contains(&additional) {
+                    out.push(additional);
+                }
+                return true;
             }
             let branches = match (schema.get("anyOf"), schema.get("oneOf")) {
-                (Some(branches), None) | (None, Some(branches)) => branches.as_array()?,
-                _ => return None,
+                (Some(branches), None) | (None, Some(branches)) => branches.as_array(),
+                _ => None,
+            };
+            let Some(branches) = branches else {
+                return false;
             };
             let mut objects = branches
                 .iter()
                 .filter(|branch| walker.may_describe_object(branch));
-            let object = objects.next()?;
+            let Some(object) = objects.next() else {
+                return false;
+            };
             if objects.next().is_some() {
-                return None;
+                return false;
             }
-            walker.object_child(object, tag)
+            walker.collect_object_children(object, tag, out)
         })
+    }
+
+    // Nested XML identifies an object, but does not choose among object variants.
+    #[cfg(test)]
+    fn object_child(&mut self, schema: &'a Value, tag: &str) -> Option<&'a Value> {
+        let mut matches = Vec::new();
+        self.collect_object_children(schema, tag, &mut matches);
+        if self.exhausted {
+            None
+        } else {
+            matches.into_iter().next()
+        }
     }
 
     fn permits_null(&mut self, schema: &'a Value) -> bool {
@@ -883,16 +970,24 @@ impl<'a> SchemaWalker<'a> {
             if let Some(allowed) = schema.as_bool() {
                 return allowed;
             }
-            if let Some(ty) = schema.get("type") {
-                let nullable = schema.get("nullable").and_then(Value::as_bool) == Some(true);
-                if !nullable
-                    && ty.as_str() != Some("null")
-                    && !ty
-                        .as_array()
-                        .is_some_and(|types| types.iter().any(|ty| ty == "null"))
-                {
-                    return false;
-                }
+            let nullable = schema.get("nullable").and_then(Value::as_bool) == Some(true);
+            if let Some(ty) = schema.get("type")
+                && !nullable
+                && ty.as_str().map(normalize_type_name) != Some("null")
+                && !ty.as_array().is_some_and(|types| {
+                    types
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|ty| normalize_type_name(ty) == "null")
+                })
+            {
+                return false;
+            }
+            if !nullable
+                && let Some(target) = walker.local_ref_target(schema)
+                && !walker.permits_null(target)
+            {
+                return false;
             }
             if schema.get("const").is_some_and(|value| !value.is_null())
                 || schema
@@ -987,17 +1082,48 @@ impl<'a> SchemaWalker<'a> {
         };
         self.with_schema(schema, false, |walker, schema| {
             if let Some(ty) = schema.get("type") {
-                if ty
-                    .as_str()
-                    .is_some_and(|declared| normalize_type_name(declared) == expected)
-                    || ty.as_array().is_some_and(|types| {
-                        types
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|declared| normalize_type_name(declared) == expected)
-                    })
-                {
-                    return true;
+                let declared_matches = |target: &str| {
+                    ty.as_str()
+                        .is_some_and(|declared| normalize_type_name(declared) == target)
+                        || ty.as_array().is_some_and(|types| {
+                            types
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|declared| normalize_type_name(declared) == target)
+                        })
+                };
+                if declared_matches(expected) {
+                    // If `const` or `enum` is also present and overlaps with the declared
+                    // `type` (e.g. `type: ["string", "integer"], enum: [1, 2]`), narrow to
+                    // the compatible literal types while ignoring misplaced enums whose
+                    // values contradict the declared `type` (e.g. `type: "array", enum: ["a"]`).
+                    let narrowed_out = schema.get("const").is_some_and(|value| {
+                        let overlaps = [
+                            "null", "boolean", "integer", "number", "string", "array", "object",
+                        ]
+                        .into_iter()
+                        .any(|t| declared_matches(t) && value_matches_type(value, t));
+                        overlaps && !value_matches_type(value, expected)
+                    }) || schema
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| {
+                            let overlaps = values.iter().any(|value| {
+                                [
+                                    "null", "boolean", "integer", "number", "string", "array",
+                                    "object",
+                                ]
+                                .into_iter()
+                                .any(|t| declared_matches(t) && value_matches_type(value, t))
+                            });
+                            overlaps
+                                && !values
+                                    .iter()
+                                    .any(|value| value_matches_type(value, expected))
+                        });
+                    if !narrowed_out {
+                        return true;
+                    }
                 }
             } else {
                 if let Some(value) = schema.get("const")
@@ -1041,26 +1167,49 @@ impl<'a> SchemaWalker<'a> {
         })
     }
 
-    fn array_item(&mut self, schema: Option<&'a Value>) -> Option<&'a Value> {
-        self.with_schema(schema?, None, |walker, schema| {
+    fn array_item_merged(&mut self, schema: &'a Value) -> Option<Cow<'a, Value>> {
+        let mut matches = Vec::new();
+        self.collect_array_items(schema, &mut matches);
+        if self.exhausted {
+            return None;
+        }
+        match matches.as_slice() {
+            [] => None,
+            [single] => Some(Cow::Borrowed(*single)),
+            many => Some(Cow::Owned(serde_json::json!({ "allOf": many }))),
+        }
+    }
+
+    fn collect_array_items(&mut self, schema: &'a Value, out: &mut Vec<&'a Value>) -> bool {
+        self.with_schema(schema, false, |walker, schema| {
+            let mut found = false;
             if let Some(items) = schema.get("items") {
-                return Some(items);
+                found = true;
+                if !out.contains(&items) {
+                    out.push(items);
+                }
             }
-            if let Some(target) = walker.local_ref_target(schema)
-                && let Some(items) = walker.array_item(Some(target))
-            {
-                return Some(items);
+            if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+                for branch in branches {
+                    found |= walker.collect_array_items(branch, out);
+                }
             }
-            for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(target) = walker.local_ref_target(schema) {
+                found |= walker.collect_array_items(target, out);
+            }
+            if found {
+                return true;
+            }
+            for key in ["anyOf", "oneOf"] {
                 if let Some(options) = schema.get(key).and_then(Value::as_array) {
                     for option in options {
-                        if let Some(items) = walker.array_item(Some(option)) {
-                            return Some(items);
+                        if walker.collect_array_items(option, out) {
+                            return true;
                         }
                     }
                 }
             }
-            None
+            false
         })
     }
 }
@@ -2261,6 +2410,135 @@ NS|</tool_call>"#;
         assert_eq!(
             parse_with_parameters(parameters, &raw),
             serde_json::json!({"days": 3})
+        );
+    }
+
+    #[test]
+    fn mixed_numeric_enum_root_ref_nested_allof_and_ref_null_constraints() {
+        let tok = "]<]minimax[>[";
+
+        // 1. Mixed integer/float enum falls through to number for decimals.
+        let params = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "step": {"enum": [0.5, 1, 2]},
+                "narrow": {"type": ["string", "integer"], "enum": [1, 2]}
+            }
+        });
+        assert_eq!(
+            parse_with_parameters(
+                params.clone(),
+                &format!("{tok}<step>0.5{tok}</step>{tok}<narrow>2{tok}</narrow>")
+            ),
+            serde_json::json!({"step": 0.5, "narrow": 2})
+        );
+        assert_eq!(
+            parse_with_parameters(params, &format!("{tok}<step>2{tok}</step>")),
+            serde_json::json!({"step": 2})
+        );
+
+        // 2. Root-level `$ref` alongside `$defs` (Pydantic recursive model shape).
+        let root_ref_params = serde_json::json!({
+            "$ref": "#/$defs/Args",
+            "$defs": {
+                "Args": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}}
+                }
+            }
+        });
+        assert_eq!(
+            parse_with_parameters(root_ref_params, &format!("{tok}<count>4{tok}</count>")),
+            serde_json::json!({"count": 4})
+        );
+
+        // 3. `$ref` with non-nullable sibling keeps literal `"null"` as string;
+        //    `nullable: true` sibling allows JSON null.
+        let ref_null_params = serde_json::json!({
+            "$defs": {"Count": {"type": "integer"}},
+            "type": "object",
+            "properties": {
+                "strict_ref": {"$ref": "#/$defs/Count", "minimum": 1},
+                "nullable_ref": {"$ref": "#/$defs/Count", "nullable": true}
+            }
+        });
+        assert_eq!(
+            parse_with_parameters(
+                ref_null_params,
+                &format!(
+                    "{tok}<strict_ref>null{tok}</strict_ref>{tok}<nullable_ref>null{tok}</nullable_ref>"
+                )
+            ),
+            serde_json::json!({"strict_ref": "null", "nullable_ref": null})
+        );
+
+        // 4. Nested `allOf` and `$ref` + local annotation property merge declarations.
+        let nested_params = serde_json::json!({
+            "$defs": {
+                "Filter": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer"}}
+                }
+            },
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "allOf": [
+                        {"properties": {"n": {"minimum": 1}}},
+                        {"properties": {"n": {"type": "integer"}}}
+                    ]
+                },
+                "annotated_ref": {
+                    "$ref": "#/$defs/Filter",
+                    "properties": {"limit": {"description": "max items"}}
+                }
+            }
+        });
+        assert_eq!(
+            parse_with_parameters(
+                nested_params,
+                &format!(
+                    "{tok}<nested>{tok}<n>5{tok}</n>{tok}</nested>\
+                     {tok}<annotated_ref>{tok}<limit>15{tok}</limit>{tok}</annotated_ref>"
+                )
+            ),
+            serde_json::json!({"nested": {"n": 5}, "annotated_ref": {"limit": 15}})
+        );
+
+        // 5. Duplicate `allOf` property must not fall through into `additionalProperties`,
+        //    and `allOf`/`$ref` array `items` merge rather than returning only the first.
+        let dedup_and_array_params = serde_json::json!({
+            "$defs": {"Ids": {"type": "array", "items": {"type": "integer"}}},
+            "type": "object",
+            "properties": {
+                "dup": {
+                    "allOf": [
+                        {"properties": {"a": {"type": "integer"}}},
+                        {"properties": {"a": {"type": "integer"}}, "additionalProperties": {"type": "string"}}
+                    ]
+                },
+                "nums": {
+                    "allOf": [
+                        {"type": "array", "items": {"minimum": 1}},
+                        {"items": {"type": "integer"}}
+                    ]
+                },
+                "ref_ids": {
+                    "$ref": "#/$defs/Ids",
+                    "items": {"description": "id"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_with_parameters(
+                dedup_and_array_params,
+                &format!(
+                    "{tok}<dup>{tok}<a>5{tok}</a>{tok}</dup>\
+                     {tok}<nums>{tok}<item>7{tok}</item>{tok}</nums>\
+                     {tok}<ref_ids>{tok}<item>9{tok}</item>{tok}</ref_ids>"
+                )
+            ),
+            serde_json::json!({"dup": {"a": 5}, "nums": [7], "ref_ids": [9]})
         );
     }
 }
