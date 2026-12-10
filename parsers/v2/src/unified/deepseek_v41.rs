@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::Context;
 use serde_json::{Map, Value};
 
 use crate::tool_calling::scan::{
-    BareRecoveryLatch, InvokeBoundary, InvokeBoundaryFactory, InvokeEmitter, ReasoningSpec,
-    WrappedBlockScanner, WrappedBlockSpec,
+    BareRecoveryLatch, InvokeBoundary, InvokeBoundaryFactory, InvokeEmitter, InvokeLatch,
+    ReasoningSpec, WrappedBlockScanner, WrappedBlockSpec,
 };
 use crate::tool_calling::traits::{Tool, ToolCallDelta};
 use crate::unified::{
@@ -27,13 +26,23 @@ pub(crate) fn deepseek_v41_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
         block_ends: vec![BLOCK_END.into()],
         invoke_start: INVOKE_START.into(),
         invoke_end: INVOKE_END.into(),
-        orphan_markers: vec![BLOCK_END.into()],
-        holdback_markers: vec![BLOCK_START.into(), BLOCK_END.into(), INVOKE_START.into()],
+        orphan_markers: vec![BLOCK_END.into(), INVOKE_END.into()],
+        holdback_markers: vec![
+            BLOCK_START.into(),
+            BLOCK_END.into(),
+            INVOKE_START.into(),
+            INVOKE_END.into(),
+            PARAMETER_START.into(),
+            PARAMETER_END.into(),
+        ],
         bare_recovery_latch: BareRecoveryLatch::Set,
+        invoke_latch: InvokeLatch::IfEmitted,
+        // A DSML block may omit its outer close after a complete invoke, and
+        // string parameters may legitimately contain `</｜DSML｜ calls>` as data.
+        drop_invoke_crossing_block_end: false,
         invoke_boundary_factory: Some(InvokeBoundaryFactory::custom(invocation_boundary)),
         preserve_special_tokens: true,
         block_separator: Some("\n\n"),
-        ..Default::default()
     };
     let scanner = WrappedBlockScanner::new(spec, DeepSeekV41).with_reasoning(ReasoningSpec {
         start: "<think>",
@@ -44,15 +53,58 @@ pub(crate) fn deepseek_v41_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
     Box::new(GuidedRouted::new(ScannerUnified::new(scanner)))
 }
 
+fn find_header_close(text: &str, start: usize, in_quote: &mut bool) -> Option<usize> {
+    let suffix = &text[start..];
+    for (offset, ch) in suffix.char_indices() {
+        count_boundary_bytes(ch.len_utf8());
+        if ch == '"' {
+            *in_quote = !*in_quote;
+        } else if ch == '>' && !*in_quote {
+            return Some(start + offset);
+        }
+    }
+    None
+}
+
 fn parameter_header(text: &str) -> Option<(&str, bool, &str)> {
-    let (name, rest) = text.strip_prefix(PARAMETER_START)?.split_once('"')?;
-    let (string, value) = rest.strip_prefix(" string=\"")?.split_once("\">")?;
-    let string = match string {
-        "true" => true,
-        "false" => false,
-        _ => return None,
-    };
-    Some((name, string, value))
+    let after_prefix = text.strip_prefix(PARAMETER_START)?;
+    let (raw_name, rest) = after_prefix.split_once('"')?;
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut in_quote = false;
+    let close_at = find_header_close(rest, 0, &mut in_quote)?;
+    let attrs = &rest[..close_at];
+    let value = &rest[close_at + 1..];
+    let is_string = attrs.contains(r#"string="true""#)
+        || attrs.contains("string='true'")
+        || attrs.contains("string=true");
+    Some((name, is_string, value))
+}
+
+fn parse_invoke_header(invoke: &str) -> Option<(&str, &str)> {
+    let after_prefix = invoke.strip_prefix(INVOKE_START)?;
+    let (raw_name, rest) = after_prefix.split_once('"')?;
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let (_, body) = rest.split_once('>')?;
+    Some((name, body))
+}
+
+fn parse_non_string_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return value;
+    }
+    match trimmed {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        "None" => Value::Null,
+        _ => Value::String(trimmed.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +146,7 @@ enum InvocationPosition {
     ParameterHeader {
         start: usize,
         scan_from: usize,
+        in_quote: bool,
     },
     ParameterValue {
         start: usize,
@@ -115,10 +168,12 @@ struct DeepSeekV41InvocationBoundary {
 
 impl DeepSeekV41InvocationBoundary {
     fn malformed_end(text: &str, start: usize, flush: bool) -> Option<usize> {
-        flush
-            .then(|| find_from(text, start, INVOKE_END))
-            .flatten()
+        if !flush {
+            return None;
+        }
+        find_from(text, start, INVOKE_END)
             .map(|at| at + INVOKE_END.len())
+            .or_else(|| find_from(text, start, BLOCK_END))
     }
 }
 
@@ -181,37 +236,51 @@ impl InvokeBoundary for DeepSeekV41InvocationBoundary {
                 InvocationPosition::BetweenParameters => {
                     let close = find_from(candidate, self.scan_from, INVOKE_END);
                     let parameter = find_from(candidate, self.scan_from, PARAMETER_START);
-                    match (close, parameter) {
-                        (Some(close), Some(parameter)) if parameter <= close => {
+                    let block_end = find_from(candidate, self.scan_from, BLOCK_END);
+                    let earliest = [
+                        parameter.map(|at| (at, 0u8)),
+                        close.map(|at| (at, 1u8)),
+                        block_end.map(|at| (at, 2u8)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    match earliest {
+                        Some((parameter, 0)) => {
                             self.position = InvocationPosition::ParameterHeader {
                                 start: parameter,
                                 scan_from: parameter + PARAMETER_START.len(),
+                                in_quote: true,
                             };
                         }
-                        (Some(close), _) => return Some(close + INVOKE_END.len()),
-                        (None, Some(parameter)) => {
-                            self.position = InvocationPosition::ParameterHeader {
-                                start: parameter,
-                                scan_from: parameter + PARAMETER_START.len(),
-                            };
-                        }
-                        (None, None) => {
+                        Some((close, 1)) => return Some(close + INVOKE_END.len()),
+                        Some((block_end, 2)) => return Some(block_end),
+                        _ => {
                             self.scan_from = next_scan_start(
                                 candidate,
-                                INVOKE_END.len().max(PARAMETER_START.len()),
+                                INVOKE_END
+                                    .len()
+                                    .max(PARAMETER_START.len())
+                                    .max(BLOCK_END.len()),
                             );
                             return None;
                         }
                     }
                 }
-                InvocationPosition::ParameterHeader { start, scan_from } => {
-                    let Some(header_end) = find_from(candidate, scan_from, "\">") else {
+                InvocationPosition::ParameterHeader {
+                    start,
+                    scan_from,
+                    mut in_quote,
+                } => {
+                    let Some(header_end) = find_header_close(candidate, scan_from, &mut in_quote)
+                    else {
                         if flush {
                             return Self::malformed_end(candidate, start, true);
                         }
                         self.position = InvocationPosition::ParameterHeader {
                             start,
-                            scan_from: next_scan_start(candidate, 2),
+                            scan_from: candidate.len(),
+                            in_quote,
                         };
                         return None;
                     };
@@ -220,7 +289,7 @@ impl InvokeBoundary for DeepSeekV41InvocationBoundary {
                         continue;
                     };
                     let value_start = candidate.len() - value.len();
-                    debug_assert!(value_start >= header_end + 2);
+                    debug_assert!(value_start > header_end);
                     self.position = InvocationPosition::ParameterValue {
                         start,
                         scan_from: value_start,
@@ -276,31 +345,50 @@ impl InvokeEmitter for DeepSeekV41 {
         invoke: &str,
         tool_index: usize,
     ) -> anyhow::Result<Option<ToolCallDelta>> {
-        let (name, body) = invoke
-            .strip_prefix(INVOKE_START)
-            .and_then(|text| text.split_once("\">"))
-            .context("invalid DeepSeek V4.1 invocation header")?;
-        anyhow::ensure!(!name.is_empty(), "empty DeepSeek V4.1 tool name");
-        let mut body = body
-            .strip_suffix(INVOKE_END)
-            .context("incomplete DeepSeek V4.1 invocation")?;
+        let Some((name, body)) = parse_invoke_header(invoke) else {
+            tracing::warn!(
+                family = "deepseek_v41",
+                "dropping DeepSeek V4.1 invocation with invalid or empty header"
+            );
+            return Ok(None);
+        };
+        let body = body.strip_suffix(INVOKE_END).unwrap_or(body);
         let mut arguments = Map::new();
-        while !body.trim().is_empty() {
-            let (name, string, value) = parameter_header(body.trim_start())
-                .context("invalid DeepSeek V4.1 parameter header")?;
-            let (raw, remainder) = value
-                .split_once(PARAMETER_END)
-                .context("incomplete DeepSeek V4.1 parameter")?;
-            let value = if string {
+        let mut cursor = 0;
+        while let Some(rel_start) = body[cursor..].find(PARAMETER_START) {
+            let start = cursor + rel_start;
+            let Some((param_name, is_string, value_slice)) = parameter_header(&body[start..])
+            else {
+                cursor = start + PARAMETER_START.len();
+                continue;
+            };
+            let value_start = body.len() - value_slice.len();
+            let (raw, next_cursor) = match value_slice.find(PARAMETER_END) {
+                Some(rel_end) => (
+                    &value_slice[..rel_end],
+                    value_start + rel_end + PARAMETER_END.len(),
+                ),
+                None => match value_slice.find(PARAMETER_START) {
+                    Some(next_param) => (
+                        value_slice[..next_param].trim_end(),
+                        value_start + next_param,
+                    ),
+                    None => (value_slice.trim_end(), body.len()),
+                },
+            };
+            let value = if is_string {
                 Value::String(raw.to_string())
             } else {
-                serde_json::from_str(raw)?
+                parse_non_string_value(raw)
             };
-            anyhow::ensure!(
-                arguments.insert(name.to_string(), value).is_none(),
-                "duplicate DeepSeek V4.1 parameter {name:?}"
-            );
-            body = remainder;
+            // Last-write-wins on duplicate parameter names (matches JSON and DeepSeek V4 DSML).
+            arguments.insert(param_name.to_string(), value);
+            cursor = next_cursor;
+        }
+        if arguments.is_empty()
+            && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(body.trim())
+        {
+            arguments = object;
         }
         Ok(Some(ToolCallDelta {
             tool_index,
@@ -643,40 +731,102 @@ mod tests {
     }
 
     #[test]
-    fn malformed_invocation_is_an_error_without_tool_deltas() {
-        for input in [
+    fn duplicate_parameters_and_non_json_typed_values_recover_cleanly() {
+        assert_every_split(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">first</｜DSML｜ parameter><｜DSML｜ parameter name=\"x\" string=\"true\">second</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"x": "second"}),
+            }],
+        );
+        assert_every_split(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"value\" string=\"false\">invalid</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
-        ] {
-            for split in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
-                let mut parser = deepseek_v41_unified(&[]);
-                let mut output = UnifiedParserOutput::default();
-                let result = parser
-                    .parse_into(&input[..split], &mut output)
-                    .and_then(|()| parser.parse_into(&input[split..], &mut output));
-                assert!(result.is_err(), "split {split}");
-                assert!(output.events.is_empty(), "split {split}");
-            }
-        }
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"value": "invalid"}),
+            }],
+        );
+        assert_every_split(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"ok\" string=\"false\">True</｜DSML｜ parameter><｜DSML｜ parameter name=\"bad\" string=\"false\">False</｜DSML｜ parameter><｜DSML｜ parameter name=\"empty\" string=\"false\">None</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"ok": true, "bad": false, "empty": null}),
+            }],
+        );
     }
 
     #[test]
-    fn closed_malformed_parameter_is_an_error_at_eof() {
-        for input in [
+    fn flexible_parameter_headers_and_missing_closers_recover() {
+        // Non-canonical `string` attribute or omitted `string` attribute
+        assert_every_split(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"value\" string=\"maybe\">1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"value": 1}),
+            }],
+        );
+        assert_every_split(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"limit\"> 42 </｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"limit": 42}),
+            }],
+        );
+        // Unclosed final parameter before `</｜DSML｜ invoke>`
+        assert_every_split(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"value\" string=\"false\">1</｜DSML｜ invoke></｜DSML｜ calls>",
-        ] {
-            for split in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
-                let mut parser = deepseek_v41_unified(&[]);
-                let mut output = UnifiedParserOutput::default();
-                let result = parser
-                    .parse_into(&input[..split], &mut output)
-                    .and_then(|()| parser.parse_into(&input[split..], &mut output))
-                    .and_then(|()| parser.finish().map(|_| ()));
-                assert!(result.is_err(), "split {split}");
-                assert!(output.events.is_empty(), "split {split}");
-            }
-        }
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"value": 1}),
+            }],
+        );
+        // Missing `</｜DSML｜ invoke>` before `</｜DSML｜ calls>` with trailing narration
+        assert_every_split(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ calls>Done.",
+            UnifiedParserStartingState::None,
+            vec![
+                UnifiedEvent::ToolCall {
+                    name: "run".into(),
+                    arguments: serde_json::json!({"cmd": "ls"}),
+                },
+                UnifiedEvent::Text {
+                    text: "Done.".into(),
+                },
+            ],
+        );
+        // Raw JSON object body inside invoke
+        assert_every_split(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">{\"cmd\":\"ls\"}</｜DSML｜ invoke></｜DSML｜ calls>",
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "run".into(),
+                arguments: serde_json::json!({"cmd": "ls"}),
+            }],
+        );
+    }
+
+    #[test]
+    fn empty_tool_name_drops_only_invalid_invoke_without_breaking_siblings() {
+        let input = concat!(
+            "<｜DSML｜ calls>",
+            "<｜DSML｜ invoke name=\"\"></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"Bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "</｜DSML｜ calls>",
+        );
+        assert_every_split(
+            input,
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "Bash".into(),
+                arguments: serde_json::json!({"command": "echo ok"}),
+            }],
+        );
     }
 
     #[test]
