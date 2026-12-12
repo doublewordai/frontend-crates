@@ -9,6 +9,8 @@
 //! format so named and required tool choices can be constrained without
 //! changing what the K3 parser expects.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use serde_json::{Map, Value};
 
 use super::builder::{ToolCallFormatBuildContext, resolve_tools_to_include};
@@ -29,8 +31,11 @@ const TOOLS_CLOSE: &str = "<|close|>tools<|sep|>";
 const CALL_CLOSE: &str = "<|close|>call<|sep|>";
 const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 const MESSAGE_CLOSE: &str = "<|close|>message<|sep|>";
+const END_OF_MSG: &str = "<|end_of_msg|>";
 
 const STRING_ATOM: &str = r"(?:[^<]|<[^|])";
+const MAX_UNION_BRANCHES: usize = 16;
+const MAX_PERMUTED_REQUIRED_KEYS: usize = 3;
 
 fn escape_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
@@ -62,6 +67,69 @@ fn one_of(elements: Vec<Format>) -> Format {
     }
 }
 
+fn json_type_to_xtml(json_type: &str) -> Option<&'static str> {
+    match json_type {
+        "string" => Some("string"),
+        "integer" | "number" => Some("number"),
+        "boolean" => Some("boolean"),
+        "null" => Some("null"),
+        "object" => Some("object"),
+        "array" => Some("array"),
+        _ => None,
+    }
+}
+
+fn value_to_xtml_type(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::Null => "null",
+        Value::Object(_) => "object",
+        Value::Array(_) => "array",
+    }
+}
+
+fn xtml_type_to_json_type(xtml_type: &str) -> &'static str {
+    match xtml_type {
+        "string" => "string",
+        "number" => "number",
+        "boolean" => "boolean",
+        "null" => "null",
+        "object" => "object",
+        "array" => "array",
+        _ => "string",
+    }
+}
+
+fn decode_json_pointer_segment(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
+fn resolve_local_ref<'a>(ref_str: &str, root_defs: &'a Map<String, Value>) -> Option<&'a Value> {
+    let pointer = ref_str.strip_prefix("#/")?;
+    let mut segments = pointer.split('/').map(decode_json_pointer_segment);
+    let root_key = segments.next()?;
+    let mut current = root_defs.get(&root_key)?;
+    for segment in segments {
+        current = current.as_object()?.get(&segment)?;
+    }
+    Some(current)
+}
+
+fn merge_ref_with_siblings(
+    target: &Map<String, Value>,
+    siblings: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut merged = target.clone();
+    for (k, v) in siblings {
+        if k != "$ref" {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
 fn bounded_string_regex(schema: &Map<String, Value>) -> Option<String> {
     let max_len = schema.get("maxLength")?.as_u64()?;
     if max_len > 4096 {
@@ -75,82 +143,364 @@ fn bounded_string_regex(schema: &Map<String, Value>) -> Option<String> {
     Some(format!("{STRING_ATOM}{{{min_len},{max_len}}}"))
 }
 
-fn argument_tag(
-    key: &str,
+fn extract_string_enum_values(schema: &Map<String, Value>) -> Option<Vec<String>> {
+    let values = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| {
+            schema
+                .get("const")
+                .and_then(Value::as_str)
+                .map(|value| vec![Value::String(value.to_string())])
+        })?;
+    if values.is_empty() || values.len() > 256 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let s = value.as_str()?;
+        if s.contains("<|") {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn null_branch_schema() -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("type".to_string(), Value::String("null".to_string()));
+    map
+}
+
+/// Resolve a property's JSON Schema into concrete `(xtml_type, branch_schema)` pairs.
+///
+/// Returns `None` when the schema is genuinely untyped/unconstrained (e.g. `{}`
+/// or an unresolved `$ref`), in which case the caller falls back to a
+/// key-scoped permissive tag rather than a tool-wide wildcard.
+fn collect_typed_branches(
     schema: &Value,
-    root_defs: Option<&Map<String, Value>>,
-) -> Option<TagFormat> {
+    root_defs: &Map<String, Value>,
+    visited_refs: &mut HashSet<String>,
+) -> Option<Vec<(&'static str, Map<String, Value>)>> {
     let schema_object = schema.as_object()?;
-    let (json_type, xtml_type) = match schema_object.get("type").and_then(Value::as_str)? {
-        "string" => ("string", "string"),
-        "integer" => ("integer", "number"),
-        "number" => ("number", "number"),
-        "boolean" => ("boolean", "boolean"),
-        "null" => ("null", "null"),
-        "object" => ("object", "object"),
-        "array" => ("array", "array"),
-        _ => return None,
-    };
+
+    if let Some(ref_str) = schema_object.get("$ref").and_then(Value::as_str) {
+        if !visited_refs.insert(ref_str.to_string()) {
+            return None;
+        }
+        let result = resolve_local_ref(ref_str, root_defs)
+            .and_then(Value::as_object)
+            .and_then(|target| {
+                let merged = Value::Object(merge_ref_with_siblings(target, schema_object));
+                collect_typed_branches(&merged, root_defs, visited_refs)
+            });
+        visited_refs.remove(ref_str);
+        return result;
+    }
+
+    let nullable = schema_object
+        .get("nullable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(type_value) = schema_object.get("type") {
+        let mut branches = Vec::new();
+        match type_value {
+            Value::String(json_type) => {
+                let xtml_type = json_type_to_xtml(json_type)?;
+                let mut branch = schema_object.clone();
+                branch.remove("nullable");
+                branches.push((xtml_type, branch));
+            }
+            Value::Array(type_list) if !type_list.is_empty() => {
+                for item in type_list {
+                    let json_type = item.as_str()?;
+                    let xtml_type = json_type_to_xtml(json_type)?;
+                    let mut branch = schema_object.clone();
+                    branch.insert("type".to_string(), Value::String(json_type.to_string()));
+                    branch.remove("nullable");
+                    branches.push((xtml_type, branch));
+                }
+            }
+            _ => return None,
+        }
+        if nullable && !branches.iter().any(|(t, _)| *t == "null") {
+            branches.push(("null", null_branch_schema()));
+        }
+        return Some(branches);
+    }
+
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(options) = schema_object.get(union_key).and_then(Value::as_array) {
+            if options.is_empty() {
+                return None;
+            }
+            let mut branches = Vec::new();
+            for option in options {
+                let sub = collect_typed_branches(option, root_defs, visited_refs)?;
+                branches.extend(sub);
+                if branches.len() > MAX_UNION_BRANCHES {
+                    return None;
+                }
+            }
+            if nullable && !branches.iter().any(|(t, _)| *t == "null") {
+                branches.push(("null", null_branch_schema()));
+            }
+            return Some(branches);
+        }
+    }
+
+    if let Some(all_of) = schema_object.get("allOf").and_then(Value::as_array) {
+        if all_of.is_empty() {
+            return None;
+        }
+        if all_of.len() == 1 {
+            if let Some(single) = all_of[0].as_object() {
+                let mut merged = schema_object.clone();
+                merged.remove("allOf");
+                let combined = merge_ref_with_siblings(single, &merged);
+                return collect_typed_branches(&Value::Object(combined), root_defs, visited_refs);
+            }
+            return None;
+        }
+        let mut typed_sub: Vec<(&'static str, Map<String, Value>)> = Vec::new();
+        for member in all_of {
+            if let Some(sub) = collect_typed_branches(member, root_defs, visited_refs) {
+                typed_sub.extend(sub);
+            }
+        }
+        let unique_types: BTreeSet<&'static str> = typed_sub.iter().map(|(t, _)| *t).collect();
+        if unique_types.len() == 1 {
+            let xtml_type = *unique_types.iter().next().expect("unique type");
+            let mut branch = if xtml_type == "string" {
+                // Merge string constraints (enum/const/minLength/maxLength) onto one map.
+                let mut merged = schema_object.clone();
+                merged.remove("allOf");
+                merged.remove("nullable");
+                for (_, sub_map) in typed_sub {
+                    for (k, v) in sub_map {
+                        merged.entry(k).or_insert(v);
+                    }
+                }
+                merged
+            } else {
+                let mut full = schema_object.clone();
+                full.remove("nullable");
+                full
+            };
+            branch
+                .entry("type".to_string())
+                .or_insert_with(|| Value::String(xtml_type_to_json_type(xtml_type).to_string()));
+            let mut branches = vec![(xtml_type, branch)];
+            if nullable && xtml_type != "null" {
+                branches.push(("null", null_branch_schema()));
+            }
+            return Some(branches);
+        }
+        return None;
+    }
+
+    if let Some(enum_values) = schema_object.get("enum").and_then(Value::as_array) {
+        if enum_values.is_empty() {
+            return None;
+        }
+        let mut grouped: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+        for value in enum_values {
+            grouped
+                .entry(value_to_xtml_type(value))
+                .or_default()
+                .push(value.clone());
+        }
+        let mut branches: Vec<(&'static str, Map<String, Value>)> = grouped
+            .into_iter()
+            .map(|(xtml_type, values)| {
+                let mut branch = Map::new();
+                branch.insert(
+                    "type".to_string(),
+                    Value::String(xtml_type_to_json_type(xtml_type).to_string()),
+                );
+                branch.insert("enum".to_string(), Value::Array(values));
+                (xtml_type, branch)
+            })
+            .collect();
+        if nullable && !branches.iter().any(|(t, _)| *t == "null") {
+            branches.push(("null", null_branch_schema()));
+        }
+        return Some(branches);
+    }
+
+    if let Some(const_value) = schema_object.get("const") {
+        let xtml_type = value_to_xtml_type(const_value);
+        let mut branch = Map::new();
+        branch.insert(
+            "type".to_string(),
+            Value::String(xtml_type_to_json_type(xtml_type).to_string()),
+        );
+        branch.insert("const".to_string(), const_value.clone());
+        let mut branches = vec![(xtml_type, branch)];
+        if nullable && xtml_type != "null" {
+            branches.push(("null", null_branch_schema()));
+        }
+        return Some(branches);
+    }
+
+    if schema_object.contains_key("properties")
+        || schema_object.contains_key("additionalProperties")
+        || schema_object.contains_key("required")
+    {
+        let mut branch = schema_object.clone();
+        branch.insert("type".to_string(), Value::String("object".to_string()));
+        branch.remove("nullable");
+        let mut branches = vec![("object", branch)];
+        if nullable {
+            branches.push(("null", null_branch_schema()));
+        }
+        return Some(branches);
+    }
+
+    if schema_object.contains_key("items") || schema_object.contains_key("prefixItems") {
+        let mut branch = schema_object.clone();
+        branch.insert("type".to_string(), Value::String("array".to_string()));
+        branch.remove("nullable");
+        let mut branches = vec![("array", branch)];
+        if nullable {
+            branches.push(("null", null_branch_schema()));
+        }
+        return Some(branches);
+    }
+
+    None
+}
+
+fn build_tag_for_xtml_group(
+    key: &str,
+    xtml_type: &str,
+    schemas: Vec<Map<String, Value>>,
+    root_defs: &Map<String, Value>,
+) -> TagFormat {
     let begin = format!(
         "{OPEN}argument key=\"{}\" type=\"{xtml_type}\"{SEP}",
         escape_attr(key)
     );
 
-    let content = if json_type == "string" {
-        let enum_values = schema_object
-            .get("enum")
-            .and_then(Value::as_array)
-            .cloned()
-            .or_else(|| {
-                schema_object
-                    .get("const")
-                    .and_then(Value::as_str)
-                    .map(|value| vec![Value::String(value.to_string())])
-            });
-        if let Some(values) = enum_values.filter(|values| {
-            !values.is_empty()
-                && values.len() <= 256
-                && values
-                    .iter()
-                    .all(|value| value.as_str().is_some_and(|string| !string.contains("<|")))
-        }) {
-            one_of(
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|value| {
-                        Format::ConstString(ConstStringFormat {
-                            value: value.to_string(),
-                        })
-                    })
-                    .collect(),
-            )
-        } else if let Some(pattern) = bounded_string_regex(schema_object) {
-            Format::Regex(RegexFormat { pattern })
-        } else {
-            Format::AnyText(AnyTextFormat {
-                excludes: vec![CLOSE.to_string()],
-            })
-        }
-    } else {
-        let mut embedded = schema_object.clone();
-        if let Some(root_defs) = root_defs {
-            for (key, value) in root_defs {
-                embedded.entry(key.clone()).or_insert_with(|| value.clone());
+    let content = match xtml_type {
+        "null" => Format::ConstString(ConstStringFormat {
+            value: "null".to_string(),
+        }),
+        "string" => {
+            let mut all_enums = Vec::new();
+            let mut enum_ok = true;
+            for schema in &schemas {
+                match extract_string_enum_values(schema) {
+                    Some(values) => {
+                        for value in values {
+                            if !all_enums.contains(&value) {
+                                all_enums.push(value);
+                            }
+                        }
+                    }
+                    None => {
+                        enum_ok = false;
+                        break;
+                    }
+                }
+            }
+            if enum_ok && !all_enums.is_empty() && all_enums.len() <= 256 {
+                one_of(
+                    all_enums
+                        .into_iter()
+                        .map(|value| Format::ConstString(ConstStringFormat { value }))
+                        .collect(),
+                )
+            } else if schemas.len() == 1
+                && let Some(pattern) = bounded_string_regex(&schemas[0])
+            {
+                Format::Regex(RegexFormat { pattern })
+            } else {
+                Format::AnyText(AnyTextFormat {
+                    excludes: vec![CLOSE.to_string()],
+                })
             }
         }
-        Format::JsonSchema(JsonSchemaFormat {
-            json_schema: Value::Object(embedded),
-            style: JsonSchemaStyle::Json,
-            max_whitespace_cnt: Some(1),
-        })
+        _ => {
+            let mut embedded = if schemas.len() == 1 {
+                schemas.into_iter().next().expect("one schema")
+            } else {
+                let mut union_map = Map::new();
+                union_map.insert(
+                    "anyOf".to_string(),
+                    Value::Array(schemas.into_iter().map(Value::Object).collect()),
+                );
+                union_map
+            };
+            for (def_key, def_value) in root_defs {
+                embedded
+                    .entry(def_key.clone())
+                    .or_insert_with(|| def_value.clone());
+            }
+            Format::JsonSchema(JsonSchemaFormat {
+                json_schema: Value::Object(embedded),
+                style: JsonSchemaStyle::Json,
+                max_whitespace_cnt: Some(1),
+            })
+        }
     };
 
-    Some(TagFormat {
+    TagFormat {
         begin,
         content: Box::new(content),
         end: ARGUMENT_CLOSE.to_string(),
-    })
+    }
+}
+
+fn argument_format_for_property(
+    key: &str,
+    schema: &Value,
+    root_defs: &Map<String, Value>,
+) -> Format {
+    let mut visited = HashSet::new();
+    let Some(branches) = collect_typed_branches(schema, root_defs, &mut visited) else {
+        return Format::Tag(permissive_argument_tag_for_key(key));
+    };
+
+    let mut grouped: BTreeMap<&'static str, Vec<Map<String, Value>>> = BTreeMap::new();
+    for (xtml_type, branch_schema) in branches {
+        grouped.entry(xtml_type).or_default().push(branch_schema);
+    }
+
+    let tags: Vec<Format> = grouped
+        .into_iter()
+        .map(|(xtml_type, schemas)| {
+            Format::Tag(build_tag_for_xtml_group(key, xtml_type, schemas, root_defs))
+        })
+        .collect();
+    if tags.is_empty() {
+        Format::Tag(permissive_argument_tag_for_key(key))
+    } else {
+        one_of(tags)
+    }
+}
+
+fn permissive_argument_tag_for_key(key: &str) -> TagFormat {
+    TagFormat {
+        begin: format!("{OPEN}argument key=\"{}\" type=\"", escape_attr(key)),
+        content: Box::new(Format::Sequence(SequenceFormat {
+            elements: vec![
+                Format::Regex(RegexFormat {
+                    pattern: format!(
+                        r#"(?:string|number|boolean|null|object|array)"{}"#,
+                        SEP.replace('|', r"\|")
+                    ),
+                }),
+                Format::AnyText(AnyTextFormat {
+                    excludes: vec![CLOSE.to_string()],
+                }),
+            ],
+        })),
+        end: ARGUMENT_CLOSE.to_string(),
+    }
 }
 
 fn permissive_argument_tag() -> TagFormat {
@@ -168,6 +518,39 @@ fn permissive_argument_tag() -> TagFormat {
         })),
         end: ARGUMENT_CLOSE.to_string(),
     }
+}
+
+fn permutations_indices(n: usize) -> Vec<Vec<usize>> {
+    match n {
+        0 => vec![vec![]],
+        1 => vec![vec![0]],
+        2 => vec![vec![0, 1], vec![1, 0]],
+        3 => vec![
+            vec![0, 1, 2],
+            vec![0, 2, 1],
+            vec![1, 0, 2],
+            vec![1, 2, 0],
+            vec![2, 0, 1],
+            vec![2, 1, 0],
+        ],
+        _ => vec![(0..n).collect()],
+    }
+}
+
+fn build_required_sequence(
+    ordered_required: &[&Format],
+    optional_filler: Option<&Format>,
+    trailing_any: &Format,
+) -> Format {
+    let mut elements = Vec::new();
+    for req in ordered_required {
+        if let Some(opt) = optional_filler {
+            elements.push(opt.clone());
+        }
+        elements.push((*req).clone());
+    }
+    elements.push(trailing_any.clone());
+    Format::Sequence(SequenceFormat { elements })
 }
 
 fn arguments_block(parameters: Option<&Value>) -> Format {
@@ -190,23 +573,70 @@ fn arguments_block(parameters: Option<&Value>) -> Format {
                 .map(|value| (key.to_string(), Value::Object(value.clone())))
         })
         .collect();
-    let tags = properties
-        .iter()
-        .map(|(key, schema)| {
-            Format::Tag(
-                argument_tag(key, schema, Some(&root_defs)).unwrap_or_else(permissive_argument_tag),
-            )
-        })
-        .collect();
-    let inner = one_of(tags);
-    let has_required = parameters
+
+    let mut prop_keys: Vec<&String> = properties.keys().collect();
+    prop_keys.sort();
+
+    let required_set: BTreeSet<String> = parameters
         .get("required")
         .and_then(Value::as_array)
-        .is_some_and(|required| !required.is_empty());
-    if has_required {
-        plus(inner)
+        .map(|required| {
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut required_formats = Vec::new();
+    let mut optional_formats = Vec::new();
+    let mut all_formats = Vec::new();
+
+    for key in prop_keys {
+        let schema = &properties[key];
+        let fmt = argument_format_for_property(key, schema, &root_defs);
+        all_formats.push(fmt.clone());
+        if required_set.contains(key) {
+            required_formats.push(fmt);
+        } else {
+            optional_formats.push(fmt);
+        }
+    }
+
+    // Required keys missing from `properties` still need to be emitted.
+    for key in &required_set {
+        if !properties.contains_key(key) {
+            let fmt = Format::Tag(permissive_argument_tag_for_key(key));
+            all_formats.push(fmt.clone());
+            required_formats.push(fmt);
+        }
+    }
+
+    if required_formats.is_empty() {
+        return star(one_of(all_formats));
+    }
+
+    if required_formats.len() == 1 && optional_formats.is_empty() {
+        return plus(required_formats.into_iter().next().expect("one required"));
+    }
+
+    let optional_filler = (!optional_formats.is_empty()).then(|| star(one_of(optional_formats)));
+    let trailing_any = star(one_of(all_formats));
+
+    if required_formats.len() <= MAX_PERMUTED_REQUIRED_KEYS {
+        let branches: Vec<Format> = permutations_indices(required_formats.len())
+            .into_iter()
+            .map(|perm| {
+                let ordered: Vec<&Format> =
+                    perm.iter().map(|&idx| &required_formats[idx]).collect();
+                build_required_sequence(&ordered, optional_filler.as_ref(), &trailing_any)
+            })
+            .collect();
+        one_of(branches)
     } else {
-        star(inner)
+        let ordered: Vec<&Format> = required_formats.iter().collect();
+        build_required_sequence(&ordered, optional_filler.as_ref(), &trailing_any)
     }
 }
 
@@ -250,13 +680,17 @@ pub(crate) fn build_kimi_k3(
     // K3's XTML wire format, but leaving its body as `any_text` lets the model
     // put a second, generic `<tool_call>...</tool_call>` representation there
     // before emitting the structurally constrained XTML call. Restrict only
-    // named choice; auto/required may legitimately include response text.
+    // named choice; auto/required may legitimately include response text, while
+    // excluding K3 control-token heads (matching vLLM's kimi_k3 structural tag)
+    // so the model cannot leak nested XTML markup inside the response channel.
     let response_content = if matches!(ctx.tool_choice, crate::tool_calling::ToolChoice::Named(_)) {
         Format::ConstString(ConstStringFormat {
             value: String::new(),
         })
     } else {
-        Format::AnyText(AnyTextFormat { excludes: vec![] })
+        Format::AnyText(AnyTextFormat {
+            excludes: vec![OPEN.to_string(), CLOSE.to_string(), END_OF_MSG.to_string()],
+        })
     };
     let response = vec![
         optional(Format::ConstString(ConstStringFormat {
@@ -385,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn non_named_choices_keep_the_existing_response_body() {
+    fn non_named_choices_exclude_k3_control_markers_in_response_body() {
         let tools = tools();
 
         for choice in [ToolChoice::Auto, ToolChoice::Required] {
@@ -400,8 +834,8 @@ mod tests {
             );
             assert_eq!(
                 response_body["excludes"],
-                json!([]),
-                "{choice:?} must retain the existing unrestricted response body"
+                json!([OPEN, CLOSE, END_OF_MSG]),
+                "{choice:?} must exclude K3 control-token heads inside response text"
             );
         }
     }
@@ -429,17 +863,9 @@ mod tests {
             serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
                 .unwrap();
         let call = &value["format"]["elements"][2]["content"]["tags"][0];
-        let argument_alternatives = &call["content"]["elements"][2]["content"]["elements"];
-        assert!(
-            argument_alternatives
-                .to_string()
-                .contains("key=\\\"city\\\"")
-        );
-        assert!(
-            argument_alternatives
-                .to_string()
-                .contains("key=\\\"days\\\"")
-        );
+        let arguments = &call["content"]["elements"][2];
+        assert!(arguments.to_string().contains("key=\\\"city\\\""));
+        assert!(arguments.to_string().contains("key=\\\"days\\\""));
     }
 
     #[test]
@@ -487,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn required_properties_use_plus_positive_index_and_bounded_whitespace() {
+    fn required_properties_enforce_required_keys_and_bounded_whitespace() {
         let tools = tools();
         let choice = ToolChoice::Auto;
         let value =
@@ -497,25 +923,192 @@ mod tests {
             .as_array()
             .unwrap();
 
-        // get_weather has required=["city"] -> plus, positive 1-based index, max_whitespace_cnt=1
+        // get_weather has required=["city"] + optional "days":
+        // Sequence([Star(days), Tag(city), Star(Or([city, days]))])
         let weather_elems = calls[0]["content"]["elements"].as_array().unwrap();
         assert_eq!(weather_elems[0]["pattern"], "[1-9][0-9]*");
-        assert_eq!(weather_elems[2]["type"], "plus");
-        let weather_args = weather_elems[2]["content"]["elements"].as_array().unwrap();
-        let json_schema_args: Vec<_> = weather_args
-            .iter()
-            .filter(|arg| arg["content"]["type"] == "json_schema")
-            .collect();
-        assert!(!json_schema_args.is_empty());
+        assert_eq!(weather_elems[2]["type"], "sequence");
+        let seq = weather_elems[2]["elements"].as_array().unwrap();
+        assert_eq!(seq.len(), 3);
+        assert_eq!(seq[0]["type"], "star");
         assert!(
-            json_schema_args
-                .iter()
-                .all(|arg| arg["content"]["max_whitespace_cnt"] == 1),
-            "every Kimi K3 json_schema argument must cap whitespace: {json_schema_args:?}"
+            seq[0]["content"]["begin"]
+                .as_str()
+                .unwrap()
+                .contains("key=\"days\"")
+        );
+        assert_eq!(seq[1]["type"], "tag");
+        assert!(seq[1]["begin"].as_str().unwrap().contains("key=\"city\""));
+        assert_eq!(seq[2]["type"], "star");
+        assert_eq!(
+            seq[0]["content"]["content"]["max_whitespace_cnt"], 1,
+            "Kimi K3 json_schema arguments must cap whitespace"
         );
 
         // run_command has no required fields -> star
         let cmd_elems = calls[1]["content"]["elements"].as_array().unwrap();
         assert_eq!(cmd_elems[2]["type"], "star");
+    }
+
+    #[test]
+    fn union_and_untyped_properties_never_emit_tool_wide_wildcard_tag() {
+        let tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["fast", "deep"]},
+                    "limit": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+                    "cursor": {"type": ["string", "null"]},
+                    "extra": {}
+                },
+                "required": ["mode"]
+            })),
+            strict: None,
+        }];
+        let choice = ToolChoice::Auto;
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let rendered = value.to_string();
+
+        // Tool-wide wildcard `"begin":"<|open|>argument "` must never appear when properties exist.
+        assert!(
+            !rendered.contains("\"<|open|>argument \""),
+            "must not emit an unscoped wildcard argument tag: {rendered}"
+        );
+        // `limit` expands into typed `number` + `null` (const_string "null") branches.
+        assert!(rendered.contains("key=\\\"limit\\\" type=\\\"number\\\""));
+        assert!(rendered.contains("key=\\\"limit\\\" type=\\\"null\\\""));
+        assert!(rendered.contains("\"value\":\"null\""));
+        // `cursor` expands into typed `string` + `null` branches.
+        assert!(rendered.contains("key=\\\"cursor\\\" type=\\\"string\\\""));
+        assert!(rendered.contains("key=\\\"cursor\\\" type=\\\"null\\\""));
+        // Untyped `extra` stays strictly pinned to key="extra".
+        assert!(rendered.contains("key=\\\"extra\\\" type=\\\""));
+        // Strict `mode` enum stays intact.
+        assert!(rendered.contains("\"value\":\"fast\""));
+        assert!(rendered.contains("\"value\":\"deep\""));
+    }
+
+    #[test]
+    fn local_ref_allof_and_untyped_enum_resolve_to_typed_tags() {
+        let tools = vec![ToolDefinition {
+            name: "query".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "Order": {"type": "string", "enum": ["asc", "desc"]},
+                    "Filter": {
+                        "type": "object",
+                        "properties": {"field": {"type": "string"}},
+                        "required": ["field"]
+                    }
+                },
+                "type": "object",
+                "properties": {
+                    "order": {"$ref": "#/$defs/Order"},
+                    "order_wrapped": {"allOf": [{"$ref": "#/$defs/Order"}]},
+                    "filter": {"$ref": "#/$defs/Filter", "nullable": true},
+                    "kind": {"enum": ["a", "b", 1, null]}
+                },
+                "required": ["order"]
+            })),
+            strict: None,
+        }];
+        let choice = ToolChoice::Auto;
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let rendered = value.to_string();
+
+        assert!(!rendered.contains("\"<|open|>argument \""));
+        assert!(rendered.contains("key=\\\"order\\\" type=\\\"string\\\""));
+        assert!(rendered.contains("key=\\\"order_wrapped\\\" type=\\\"string\\\""));
+        assert!(rendered.contains("key=\\\"filter\\\" type=\\\"object\\\""));
+        assert!(rendered.contains("key=\\\"filter\\\" type=\\\"null\\\""));
+        assert!(rendered.contains("key=\\\"kind\\\" type=\\\"string\\\""));
+        assert!(rendered.contains("key=\\\"kind\\\" type=\\\"number\\\""));
+        assert!(rendered.contains("key=\\\"kind\\\" type=\\\"null\\\""));
+    }
+
+    #[test]
+    fn required_keys_permute_up_to_three_and_sequence_at_four() {
+        let make_tool = |req: &[&str]| {
+            let mut props = serde_json::Map::new();
+            for key in ["a", "b", "c", "d", "opt"] {
+                props.insert(key.to_string(), json!({"type": "string"}));
+            }
+            vec![ToolDefinition {
+                name: "op".to_string(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": props,
+                    "required": req
+                })),
+                strict: None,
+            }]
+        };
+        let choice = ToolChoice::Named("op".to_string());
+
+        let v2 = serde_json::to_value(
+            build_kimi_k3(&context(&choice, &make_tool(&["a", "b"])))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let args2 = &v2["format"]["elements"][2]["content"]["tags"][0]["content"]["elements"][2];
+        assert_eq!(args2["type"], "or");
+        assert_eq!(args2["elements"].as_array().unwrap().len(), 2);
+
+        let v3 = serde_json::to_value(
+            build_kimi_k3(&context(&choice, &make_tool(&["a", "b", "c"])))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let args3 = &v3["format"]["elements"][2]["content"]["tags"][0]["content"]["elements"][2];
+        assert_eq!(args3["type"], "or");
+        assert_eq!(args3["elements"].as_array().unwrap().len(), 6);
+
+        let v4 = serde_json::to_value(
+            build_kimi_k3(&context(&choice, &make_tool(&["d", "b", "a", "c"])))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let args4 = &v4["format"]["elements"][2]["content"]["tags"][0]["content"]["elements"][2];
+        assert_eq!(args4["type"], "sequence");
+        // Sorted order: opt*, a, opt*, b, opt*, c, opt*, d, all*
+        let elems = args4["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), 9);
+        assert!(elems[1]["begin"].as_str().unwrap().contains("key=\"a\""));
+        assert!(elems[3]["begin"].as_str().unwrap().contains("key=\"b\""));
+        assert!(elems[5]["begin"].as_str().unwrap().contains("key=\"c\""));
+        assert!(elems[7]["begin"].as_str().unwrap().contains("key=\"d\""));
+    }
+
+    #[test]
+    fn cyclic_ref_falls_back_safely_to_key_scoped_tag() {
+        let tools = vec![ToolDefinition {
+            name: "tree".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "Loop": {"$ref": "#/$defs/Loop"}
+                },
+                "type": "object",
+                "properties": {
+                    "node": {"$ref": "#/$defs/Loop"}
+                },
+                "required": ["node"]
+            })),
+            strict: None,
+        }];
+        let choice = ToolChoice::Auto;
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let rendered = value.to_string();
+        assert!(!rendered.contains("\"<|open|>argument \""));
+        assert!(rendered.contains("key=\\\"node\\\" type=\\\""));
     }
 }
