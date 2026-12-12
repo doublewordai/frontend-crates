@@ -341,9 +341,9 @@ fn parse_parameters(
     let end_escaped = regex::escape(&config.parameter_end);
 
     // The `string="true|false"` attribute is optional: some model outputs omit it.
-    // When absent we best-effort parse the value (JSON → String fallback).
+    // When absent we best-effort parse the value (JSON → Python literal → String fallback).
     let param_pattern = format!(
-        r#"(?s){}\"([^"]+)\"(?:\s+string=\"(true|false)\")?\s*>(.*?){}"#,
+        r#"(?s){}\"([^"]+)\"(?:\s+string=[\"']?(true|false)[\"']?)?\s*>(.*?){}"#,
         prefix_escaped, end_escaped
     );
 
@@ -352,18 +352,23 @@ fn parse_parameters(
     for param_match in param_regex.captures_iter(content) {
         if let (Some(name_match), Some(value_match)) = (param_match.get(1), param_match.get(3)) {
             let param_name = name_match.as_str().trim();
-            let param_value = value_match.as_str().trim();
+            let raw_value = value_match.as_str();
 
             // Parse value based on string attribute (if present).
-            // `string="true"` forces the String branch; every other case
-            // (`string="false"` or attribute omitted) tries JSON first and
-            // falls back to String.
+            // `string="true"` preserves the raw string verbatim (including leading/trailing
+            // whitespace/indentation); every other case trims and tries JSON / Python literals
+            // before falling back to String.
             let string_attr = param_match.get(2).map(|m| m.as_str());
             let value = if string_attr == Some("true") {
-                serde_json::Value::String(param_value.to_string())
+                serde_json::Value::String(raw_value.to_string())
             } else {
-                serde_json::from_str(param_value)
-                    .unwrap_or_else(|_| serde_json::Value::String(param_value.to_string()))
+                let trimmed = raw_value.trim();
+                serde_json::from_str(trimmed).unwrap_or_else(|_| match trimmed {
+                    "True" => serde_json::Value::Bool(true),
+                    "False" => serde_json::Value::Bool(false),
+                    "None" => serde_json::Value::Null,
+                    _ => serde_json::Value::String(trimmed.to_string()),
+                })
             };
 
             parameters.insert(param_name.to_string(), value);
@@ -1385,5 +1390,27 @@ mod tests {
         let (_, args1) = extract_name_and_args(calls[1].clone());
         assert_eq!(args0["city"], "NYC");
         assert_eq!(args1["city"], "LA");
+    }
+
+    #[test]
+    fn test_dsml_preserves_string_whitespace_and_parses_python_literals() {
+        let input = concat!(
+            "<｜DSML｜tool_calls>\n",
+            "<｜DSML｜invoke name=\"edit\">\n",
+            "<｜DSML｜parameter name=\"patch\" string=\"true\">  line1\n    line2\n</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"dry_run\" string=\"false\">True</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"force\" string=\"false\">False</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"note\" string=\"false\">None</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜tool_calls>",
+        );
+        let config = get_v4_test_config();
+        let (calls, _) = try_tool_call_parse_dsml(input, &config).unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = extract_name_and_args(calls[0].clone());
+        assert_eq!(args["patch"], "  line1\n    line2\n");
+        assert_eq!(args["dry_run"], true);
+        assert_eq!(args["force"], false);
+        assert_eq!(args["note"], serde_json::Value::Null);
     }
 }
