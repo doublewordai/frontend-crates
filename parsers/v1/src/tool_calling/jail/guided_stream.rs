@@ -129,22 +129,34 @@ pub(crate) struct GuidedStreamCursor {
     pending_key: Option<String>,
     element: Element,
     index: usize,
+    /// Optional exact tool-name filter (`tool_choice=named`). When set, calls
+    /// for other tool names are refused before commit, and array roots disable
+    /// incremental emission so post-filter re-indexing never drifts from source
+    /// array indices.
+    named_tool: Option<String>,
     /// Calls already put on the wire, keyed in the cursor's source-index space.
     streamed: BTreeMap<usize, StreamedCall>,
 }
 
 impl GuidedStreamCursor {
     pub(crate) fn new(format: &ToolChoiceFormat) -> Self {
+        Self::new_with_named_filter(format, None)
+    }
+
+    pub(crate) fn new_with_named_filter(
+        format: &ToolChoiceFormat,
+        named_tool: Option<&str>,
+    ) -> Self {
         let mode = match format {
             ToolChoiceFormat::ArrayOfTools => Mode::Array,
             ToolChoiceFormat::SingleObject { tool_name } => Mode::Single {
                 tool_name: tool_name.clone(),
             },
         };
-        Self::with_mode(mode)
+        Self::with_mode(mode, named_tool.map(ToOwned::to_owned))
     }
 
-    fn with_mode(mode: Mode) -> Self {
+    fn with_mode(mode: Mode, named_tool: Option<String>) -> Self {
         Self {
             mode,
             scanned: 0,
@@ -159,13 +171,15 @@ impl GuidedStreamCursor {
             pending_key: None,
             element: Element::default(),
             index: 0,
+            named_tool,
             streamed: BTreeMap::new(),
         }
     }
 
     pub(crate) fn reset(&mut self) {
         let mode = self.mode.clone();
-        *self = Self::with_mode(mode);
+        let named_tool = self.named_tool.clone();
+        *self = Self::with_mode(mode, named_tool);
     }
 
     pub(crate) fn streamed(&self) -> &BTreeMap<usize, StreamedCall> {
@@ -285,6 +299,10 @@ impl GuidedStreamCursor {
             }
             '{' | '[' => {
                 if !self.root_seen {
+                    if ch == '[' && self.named_tool.is_some() {
+                        self.disabled = true;
+                        return;
+                    }
                     self.root_seen = true;
                     self.key_depth = if ch == '[' { 2 } else { 1 };
                 }
@@ -329,6 +347,12 @@ impl GuidedStreamCursor {
                     self.maybe_commit(out);
                     self.flush(payload, cut, out);
                     self.finish_element();
+                }
+                if self.root_seen && self.depth == 0 {
+                    // Root JSON object/array closed; stop scanning so trailing
+                    // wrapper tokens or a subsequent call in the same chunk
+                    // cannot be lexed as part of this payload.
+                    self.disabled = true;
                 }
             }
             ':' if self.depth == self.key_depth && self.slot == Slot::Colon => {
@@ -436,6 +460,14 @@ impl GuidedStreamCursor {
                 None => return,
             },
         };
+        if self
+            .named_tool
+            .as_deref()
+            .is_some_and(|required| required != name)
+        {
+            self.element.blocked = true;
+            return;
+        }
         self.element.committed = true;
         self.streamed.insert(
             self.index,
