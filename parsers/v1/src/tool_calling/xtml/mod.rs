@@ -3,7 +3,7 @@
 
 //! Parsers for XTML channel grammars.
 
-mod kimi_k3_parser;
+pub(crate) mod kimi_k3_parser;
 
 pub(crate) use kimi_k3_parser::{
     END_OF_MSG, JAIL_BOUNDARIES, MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN,
