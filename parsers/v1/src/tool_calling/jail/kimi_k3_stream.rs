@@ -28,15 +28,17 @@ use crate::tool_calling::xtml::kimi_k3_parser::{
     TOOLS_CLOSE, TOOLS_OPEN, attr_value, encode_argument_value, parse_attrs,
 };
 
-/// Holdback bytes so a split close tag at the end of a chunk is never emitted as data.
-const ARGUMENT_CLOSE_HOLDBACK: usize = SPACED_ARGUMENT_CLOSE.len() - 1;
-const JSON_CLOSE_HOLDBACK: usize = SPACED_JSON_CLOSE.len() - 1;
+/// Holdback bytes so a split close or outer/restart marker at the end of a chunk
+/// is never partially emitted into an argument payload.
+/// `SPACED_RESPONSE_CLOSE` (26 bytes) is the longest aborting or closing marker.
+const ARG_BODY_HOLDBACK: usize = SPACED_RESPONSE_CLOSE.len() - 1;
 /// Largest tag prefix inspected in `SeekingCall` / `InCall` before concluding non-call text.
 const MAX_TAG_PREFIX_LEN: usize = SPACED_ARGUMENT_OPEN_PREFIX.len();
 
 #[derive(Debug, Clone)]
 struct ActiveCall {
     tool_name: String,
+    in_tools: bool,
     committed: bool,
     has_args: bool,
     is_json_mode: bool,
@@ -149,11 +151,20 @@ impl KimiK3StreamCursor {
             })
             .arguments
             .push_str(&arguments);
-        out.push(GuidedDelta {
-            tool_index: self.tool_index,
-            name,
-            arguments,
-        });
+        if let Some(last) = out.last_mut()
+            && last.tool_index == self.tool_index
+        {
+            if last.name.is_none() {
+                last.name = name;
+            }
+            last.arguments.push_str(&arguments);
+        } else {
+            out.push(GuidedDelta {
+                tool_index: self.tool_index,
+                name,
+                arguments,
+            });
+        }
     }
 
     /// Advance forward over `payload` and append any newly streamable tool-call deltas to `out`.
@@ -263,6 +274,7 @@ impl KimiK3StreamCursor {
             self.scanned += prefix_len + sep_pos + SEP.len();
             self.state = CursorState::InCall(ActiveCall {
                 tool_name: tool_name.to_string(),
+                in_tools: entered_tools,
                 committed: false,
                 has_args: false,
                 is_json_mode: false,
@@ -320,6 +332,7 @@ impl KimiK3StreamCursor {
             ) else {
                 unreachable!();
             };
+            let in_tools = call.in_tools;
             if !call.is_json_mode {
                 if !call.committed {
                     // Empty argument object `{}`.
@@ -330,6 +343,12 @@ impl KimiK3StreamCursor {
             }
             self.scanned += close_len;
             self.tool_index += 1;
+            if !in_tools {
+                // Bare call ends the jailed span at this `CALL_CLOSE`; do not advance
+                // into any trailing call that `handle_trailing_content` will re-jail.
+                self.disabled = true;
+                return false;
+            }
             return true;
         }
 
@@ -449,12 +468,12 @@ impl KimiK3StreamCursor {
             return false;
         }
 
-        // Bail out if an unclosed response-tools restart appears before ARGUMENT_CLOSE.
+        // Bail out if an outer close or response-tools restart appears before ARGUMENT_CLOSE.
         if let Some((close_rel, close_len)) =
             find_first_marker(rest, ARGUMENT_CLOSE, SPACED_ARGUMENT_CLOSE)
         {
             let slice = &rest[..close_rel];
-            if contains_response_restart(slice) {
+            if contains_aborting_marker(slice) {
                 self.disabled = true;
                 return false;
             }
@@ -474,19 +493,20 @@ impl KimiK3StreamCursor {
             return true;
         }
 
-        // Hold back enough bytes so a partial close marker at the end of `rest` is never emitted.
-        if rest.len() <= ARGUMENT_CLOSE_HOLDBACK {
+        // Scan full `rest` for outer/restart markers before releasing any bytes so a marker
+        // straddling `safe_rel` cannot be partially emitted into the argument payload.
+        if contains_aborting_marker(rest) {
+            self.disabled = true;
             return false;
         }
-        let safe_rel = floor_char_boundary(rest, rest.len() - ARGUMENT_CLOSE_HOLDBACK);
+        if rest.len() <= ARG_BODY_HOLDBACK {
+            return false;
+        }
+        let safe_rel = floor_char_boundary(rest, rest.len() - ARG_BODY_HOLDBACK);
         if safe_rel == 0 {
             return false;
         }
         let slice = &rest[..safe_rel];
-        if contains_response_restart(slice) {
-            self.disabled = true;
-            return false;
-        }
         let CursorState::InStringArg(mut call) = std::mem::replace(
             &mut self.state,
             CursorState::SeekingCall {
@@ -520,6 +540,16 @@ impl KimiK3StreamCursor {
         if let Some((close_rel, close_len)) =
             find_first_marker(rest, ARGUMENT_CLOSE, SPACED_ARGUMENT_CLOSE)
         {
+            let close_abs = self.scanned + close_rel;
+            let check_slice = if streaming {
+                &payload[self.scanned..close_abs]
+            } else {
+                &payload[value_start..close_abs]
+            };
+            if contains_aborting_marker(check_slice) {
+                self.disabled = true;
+                return false;
+            }
             let CursorState::InStructuredArg {
                 mut call,
                 prefix,
@@ -538,7 +568,6 @@ impl KimiK3StreamCursor {
                 unreachable!();
             };
 
-            let close_abs = self.scanned + close_rel;
             if streaming {
                 let tail = &payload[self.scanned..close_abs];
                 let compacted = compact_json_chunk(tail, &mut in_json_string, &mut json_escaped);
@@ -557,18 +586,18 @@ impl KimiK3StreamCursor {
         }
 
         // Not closed yet: check whether we can start/continue incremental compacted JSON streaming.
-        if rest.len() <= ARGUMENT_CLOSE_HOLDBACK {
+        if contains_aborting_marker(rest) {
+            self.disabled = true;
             return false;
         }
-        let safe_rel = floor_char_boundary(rest, rest.len() - ARGUMENT_CLOSE_HOLDBACK);
+        if rest.len() <= ARG_BODY_HOLDBACK {
+            return false;
+        }
+        let safe_rel = floor_char_boundary(rest, rest.len() - ARG_BODY_HOLDBACK);
         if safe_rel == 0 {
             return false;
         }
         let slice = &rest[..safe_rel];
-        if contains_response_restart(slice) {
-            self.disabled = true;
-            return false;
-        }
 
         if !streaming {
             // Only stream incrementally if the first non-whitespace byte is `{` or `[`.
@@ -630,8 +659,20 @@ impl KimiK3StreamCursor {
         let Some((close_rel, close_len)) =
             find_first_marker(rest, ARGUMENT_CLOSE, SPACED_ARGUMENT_CLOSE)
         else {
+            if contains_aborting_marker(rest) {
+                self.disabled = true;
+            }
             return false;
         };
+        let close_abs = self.scanned + close_rel;
+        let value_start = match &self.state {
+            CursorState::InScalarArg { value_start, .. } => *value_start,
+            _ => unreachable!(),
+        };
+        if contains_aborting_marker(&payload[value_start..close_abs]) {
+            self.disabled = true;
+            return false;
+        }
         let CursorState::InScalarArg {
             mut call,
             prefix,
@@ -646,7 +687,6 @@ impl KimiK3StreamCursor {
         else {
             unreachable!();
         };
-        let close_abs = self.scanned + close_rel;
         let raw = &payload[value_start..close_abs];
         let encoded = encode_argument_value(&arg_type, raw);
         call.has_args = true;
@@ -664,7 +704,7 @@ impl KimiK3StreamCursor {
         if let Some((close_rel, close_len)) = find_first_marker(rest, JSON_CLOSE, SPACED_JSON_CLOSE)
         {
             let slice = &rest[..close_rel];
-            if contains_response_restart(slice) {
+            if contains_aborting_marker(slice) {
                 self.disabled = true;
                 return false;
             }
@@ -685,18 +725,18 @@ impl KimiK3StreamCursor {
             return true;
         }
 
-        if rest.len() <= JSON_CLOSE_HOLDBACK {
+        if contains_aborting_marker(rest) {
+            self.disabled = true;
             return false;
         }
-        let safe_rel = floor_char_boundary(rest, rest.len() - JSON_CLOSE_HOLDBACK);
+        if rest.len() <= ARG_BODY_HOLDBACK {
+            return false;
+        }
+        let safe_rel = floor_char_boundary(rest, rest.len() - ARG_BODY_HOLDBACK);
         if safe_rel == 0 {
             return false;
         }
         let slice = &rest[..safe_rel];
-        if contains_response_restart(slice) {
-            self.disabled = true;
-            return false;
-        }
         let CursorState::InJsonArg(mut call) = std::mem::replace(
             &mut self.state,
             CursorState::SeekingCall {
@@ -774,8 +814,20 @@ fn could_be_prefix_of_any(rest: &str, markers: &[&str]) -> bool {
     markers.iter().any(|m| m.starts_with(rest))
 }
 
-fn contains_response_restart(slice: &str) -> bool {
-    slice.contains(RESPONSE_CLOSE) || slice.contains(SPACED_RESPONSE_CLOSE)
+fn contains_aborting_marker(slice: &str) -> bool {
+    [
+        RESPONSE_CLOSE,
+        SPACED_RESPONSE_CLOSE,
+        CALL_CLOSE,
+        SPACED_CALL_CLOSE,
+        TOOLS_CLOSE,
+        SPACED_TOOLS_CLOSE,
+        MESSAGE_CLOSE,
+        SPACED_MESSAGE_CLOSE,
+        END_OF_MSG,
+    ]
+    .iter()
+    .any(|marker| slice.contains(marker))
 }
 
 fn floor_char_boundary(s: &str, mut index: usize) -> usize {

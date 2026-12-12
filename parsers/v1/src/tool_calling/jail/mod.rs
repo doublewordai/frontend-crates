@@ -3895,6 +3895,147 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kimi_k3_bare_call_followed_by_second_bare_call_does_not_duplicate() {
+        let responses = apply_kimi_k3(vec![
+            text_chunk(
+                "<|open|>call tool=\"a\" index=\"1\"<|sep|>\
+                 <|open|>argument key=\"x\" type=\"string\"<|sep|>hello",
+            ),
+            text_chunk(
+                "world<|close|>argument<|sep|><|close|>call<|sep|>\
+                 <|open|>call tool=\"b\" index=\"2\"<|sep|>\
+                 <|open|>argument key=\"y\" type=\"string\"<|sep|>ok\
+                 <|close|>argument<|sep|><|close|>call<|sep|>",
+            ),
+        ])
+        .await;
+
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![
+                ("a".to_string(), r#"{"x":"helloworld"}"#.to_string()),
+                ("b".to_string(), r#"{"y":"ok"}"#.to_string()),
+            ]
+        );
+        let mut ids_per_index: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        for resp in &responses {
+            if let Some(ref data) = resp.data {
+                for choice in &data.choices {
+                    if let Some(ref tcs) = choice.delta.tool_calls {
+                        for tc in tcs {
+                            if tc.id.is_some() {
+                                *ids_per_index.entry(tc.index).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ids_per_index.into_iter().collect::<Vec<_>>(),
+            vec![(0, 1), (1, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_split_response_restart_and_unclosed_arg_never_leak_xtml() {
+        // Case A: `<|close|>response<|sep|>` straddling the holdback boundary.
+        let restart_chunks = vec![
+            text_chunk(
+                "<|open|>tools<|sep|><|open|>call tool=\"a\" index=\"1\"<|sep|>\
+                 <|open|>argument key=\"s\" type=\"string\"<|sep|>hello<|close|>response<|sep|><|open|>tools<|sep|>",
+            ),
+            text_chunk(
+                "<|open|>call tool=\"b\" index=\"1\"<|sep|>\
+                 <|open|>argument key=\"s\" type=\"string\"<|sep|>recovered\
+                 <|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            ),
+        ];
+        let responses = apply_kimi_k3(restart_chunks).await;
+        for (_, args) in collect_tool_calls(&responses) {
+            assert!(
+                !args.contains("<|close|>") && !args.contains("<|open|>"),
+                "XTML marker leaked into streamed args: {args}"
+            );
+        }
+
+        // Case B: unclosed argument before `<|close|>call<|sep|><|close|>tools<|sep|>`.
+        let truncated_arg_chunks = vec![
+            text_chunk(
+                "<|open|>tools<|sep|><|open|>call tool=\"a\" index=\"1\"<|sep|>\
+                 <|open|>argument key=\"s\" type=\"string\"<|sep|>partial_payload",
+            ),
+            text_chunk("<|close|>call<|sep|><|close|>tools<|sep|>"),
+        ];
+        let responses = apply_kimi_k3(truncated_arg_chunks).await;
+        for (_, args) in collect_tool_calls(&responses) {
+            assert!(
+                !args.contains("<|close|>") && !args.contains("<|open|>"),
+                "unclosed arg leaked outer XTML close marker: {args}"
+            );
+        }
+
+        // Case C: unclosed raw `<|open|>json` before `<|close|>call<|sep|><|close|>tools<|sep|>`.
+        let truncated_json_chunks = vec![
+            text_chunk(
+                "<|open|>tools<|sep|><|open|>call tool=\"a\" index=\"1\"<|sep|>\
+                 <|open|>json<|sep|>{\"k\":\"partial",
+            ),
+            text_chunk("<|close|>call<|sep|><|close|>tools<|sep|>"),
+        ];
+        let responses = apply_kimi_k3(truncated_json_chunks).await;
+        for (_, args) in collect_tool_calls(&responses) {
+            assert!(
+                !args.contains("<|close|>") && !args.contains("<|open|>"),
+                "unclosed json arg leaked outer XTML close marker: {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_coalesces_same_index_deltas_per_chunk() {
+        let responses = apply_kimi_k3(vec![
+            text_chunk(
+                "<|open|>tools<|sep|><|open|>call tool=\"multi\" index=\"1\"<|sep|>\
+                 <|open|>argument key=\"a\" type=\"string\"<|sep|>v1",
+            ),
+            text_chunk(
+                "<|close|>argument<|sep|>\
+                 <|open|>argument key=\"b\" type=\"number\"<|sep|>7<|close|>argument<|sep|>\
+                 <|open|>argument key=\"c\" type=\"string\"<|sep|>v3<|close|>argument<|sep|>\
+                 <|close|>call<|sep|>",
+            ),
+            text_chunk("<|close|>tools<|sep|>"),
+        ])
+        .await;
+
+        for resp in &responses {
+            if let Some(ref data) = resp.data {
+                for choice in &data.choices {
+                    if let Some(ref tcs) = choice.delta.tool_calls {
+                        let mut seen = std::collections::HashSet::new();
+                        for tc in tcs {
+                            assert!(
+                                seen.insert(tc.index),
+                                "duplicate tool_index {} in single SSE chunk: {tcs:?}",
+                                tc.index
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![(
+                "multi".to_string(),
+                r#"{"a":"v1","b":7,"c":"v3"}"#.to_string()
+            )]
+        );
+    }
+
     /// Helper: build a single-choice stream chunk with text content and logprobs
     #[allow(deprecated)]
     fn text_chunk_with_logprobs(text: &str) -> Annotated<CreateChatCompletionStreamResponse> {
