@@ -23,6 +23,8 @@ use guided_stream::{GuidedDelta, GuidedStreamCursor, StreamedCall};
 mod kimi_k3_stream;
 use kimi_k3_stream::KimiK3StreamCursor;
 mod prefix_matcher;
+mod wrapped_json_stream;
+use wrapped_json_stream::WrappedJsonStreamCursor;
 
 use async_stream::stream;
 // These are all shared `dynamo-*` types, which is why moving the jail here is
@@ -76,6 +78,7 @@ const KIMI_K3_LONGEST_MARKER: usize = SPACED_MESSAGE_CLOSE.len();
 enum StreamCursor {
     Guided(GuidedStreamCursor),
     KimiK3(KimiK3StreamCursor),
+    WrappedJson(WrappedJsonStreamCursor),
 }
 
 impl StreamCursor {
@@ -83,6 +86,7 @@ impl StreamCursor {
         match self {
             Self::Guided(cursor) => cursor.advance(payload, out),
             Self::KimiK3(cursor) => cursor.advance(payload, out),
+            Self::WrappedJson(cursor) => cursor.advance(payload, out),
         }
     }
 
@@ -90,6 +94,7 @@ impl StreamCursor {
         match self {
             Self::Guided(cursor) => cursor.streamed(),
             Self::KimiK3(cursor) => cursor.streamed(),
+            Self::WrappedJson(cursor) => cursor.streamed(),
         }
     }
 
@@ -97,6 +102,7 @@ impl StreamCursor {
         match self {
             Self::Guided(cursor) => cursor.reset(),
             Self::KimiK3(cursor) => cursor.reset(),
+            Self::WrappedJson(cursor) => cursor.reset(),
         }
     }
 }
@@ -110,6 +116,10 @@ fn is_harmony_parser(parser: Option<&str>) -> bool {
 
 fn is_kimi_k3_parser(parser: Option<&str>) -> bool {
     matches!(parser, Some("kimi_k3" | "kimi-k3"))
+}
+
+fn is_ergo_parser(parser: Option<&str>) -> bool {
+    parser == Some("ergo")
 }
 
 fn contains_harmony_protocol(text: &str) -> bool {
@@ -515,15 +525,19 @@ impl ChoiceJailState {
         index: u32,
         starts_jailed: bool,
         guided: Option<&ToolChoiceFormat>,
-        kimi_k3: bool,
+        tool_call_parser: Option<&str>,
         tool_definitions: Option<&[ToolDefinition]>,
         named_tool: Option<&str>,
     ) -> Self {
         let guided_cursor = if let Some(format) = guided {
             Some(StreamCursor::Guided(GuidedStreamCursor::new(format)))
-        } else if kimi_k3 {
+        } else if is_kimi_k3_parser(tool_call_parser) {
             Some(StreamCursor::KimiK3(KimiK3StreamCursor::new(
                 tool_definitions,
+                named_tool,
+            )))
+        } else if is_ergo_parser(tool_call_parser) {
+            Some(StreamCursor::WrappedJson(WrappedJsonStreamCursor::ergo(
                 named_tool,
             )))
         } else {
@@ -1247,7 +1261,7 @@ impl ChoiceJailStateCollection {
         index: u32,
         starts_jailed: bool,
         guided: Option<&ToolChoiceFormat>,
-        kimi_k3: bool,
+        tool_call_parser: Option<&str>,
         tool_definitions: Option<&[ToolDefinition]>,
         named_tool: Option<&str>,
     ) -> &mut ChoiceJailState {
@@ -1263,7 +1277,7 @@ impl ChoiceJailStateCollection {
                     index,
                     starts_jailed,
                     guided,
-                    kimi_k3,
+                    tool_call_parser,
                     tool_definitions,
                     named_tool,
                 );
@@ -1430,7 +1444,7 @@ impl JailedStream {
                                     choice.index,
                                     self.is_immediate(),
                                     self.guided_format(),
-                                    separates_k3_reasoning,
+                                    self.tool_call_parser.as_deref(),
                                     self.tool_definitions.as_deref(),
                                     self.named_tool_name.as_deref(),
                                 );
@@ -1493,7 +1507,7 @@ impl JailedStream {
                                 choice.index,
                                 self.is_immediate(),
                                 self.guided_format(),
-                                separates_k3_reasoning,
+                                self.tool_call_parser.as_deref(),
                                 self.tool_definitions.as_deref(),
                                 self.named_tool_name.as_deref(),
                             );
@@ -4638,14 +4652,16 @@ mod tests {
                 .apply_with_finish_reason(Box::pin(stream::iter(chunks)))
                 .collect()
                 .await;
-            let tool_calls = collect_tool_calls(&responses);
+            let tool_calls = reassemble_tool_calls(&responses);
             assert_eq!(
                 tool_calls.len(),
                 2,
                 "{label}: expected both parallel tool calls, got {tool_calls:?}"
             );
             assert_eq!(tool_calls[0].0, "read_file", "{label}");
+            assert_eq!(tool_calls[0].1, r#"{"path":"a.py"}"#, "{label}");
             assert_eq!(tool_calls[1].0, "list_dir", "{label}");
+            assert_eq!(tool_calls[1].1, r#"{"dir":"src"}"#, "{label}");
             let leaked_content: String = responses
                 .iter()
                 .filter_map(|r| r.data.as_ref())
@@ -4668,5 +4684,129 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ergo_streams_tool_call_arguments_incrementally_before_end_marker() {
+        let jail = JailedStream::builder()
+            .tool_call_parser("ergo")
+            .jail_start_sequence("<ctrl3>")
+            .jail_end_sequence("<ctrl4>")
+            .build();
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut out_stream = Box::pin(jail.apply_with_finish_reason(rx));
+
+        tx.unbounded_send(text_chunk(
+            r#"<ctrl3>{"name":"write_file","arguments":{"path":"src/main.rs","content":"fn main() {"#,
+        ))
+        .unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), out_stream.next())
+            .await
+            .expect("ergo must stream tool call before <ctrl4> arrives")
+            .expect("stream yielded chunk");
+        let tcs = first
+            .data
+            .as_ref()
+            .unwrap()
+            .choices
+            .first()
+            .unwrap()
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("expected streamed tool_calls delta before <ctrl4>");
+        assert_eq!(
+            tcs[0].function.as_ref().unwrap().name.as_deref(),
+            Some("write_file")
+        );
+
+        tx.unbounded_send(text_chunk(r#" println!(\"hi\"); }"}}<ctrl4>"#))
+            .unwrap();
+        tx.unbounded_send(terminal_chunk()).unwrap();
+        drop(tx);
+
+        let mut responses = vec![first];
+        while let Some(item) = out_stream.next().await {
+            responses.push(item);
+        }
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![(
+                "write_file".to_string(),
+                r#"{"path":"src/main.rs","content":"fn main() { println!(\"hi\"); }"}"#.to_string(),
+            )]
+        );
+        assert_eq!(
+            final_finish_reason(&responses),
+            Some(FinishReason::ToolCalls)
+        );
+    }
+
+    #[tokio::test]
+    async fn ergo_streaming_eof_truncation_reconciles_without_duplication() {
+        let jail = JailedStream::builder()
+            .tool_call_parser("ergo")
+            .jail_start_sequence("<ctrl3>")
+            .jail_end_sequence("<ctrl4>")
+            .build();
+        let chunks = vec![
+            text_chunk(r#"<ctrl3>{"name":"write_file","arguments":{"content":"hello "#),
+            text_chunk("world from truncated stream"),
+            terminal_chunk(),
+        ];
+        let responses: Vec<_> = jail
+            .apply_with_finish_reason(Box::pin(stream::iter(chunks)))
+            .collect()
+            .await;
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![(
+                "write_file".to_string(),
+                r#"{"content":"hello world from truncated stream"}"#.to_string(),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn ergo_streaming_utf8_char_by_char_and_named_tool_filter() {
+        let payload = "<ctrl3>{\"name\":\"edit\",\"arguments\":{\"body\":\"café 🚀 你好\"}}<ctrl4>";
+        let chunks: Vec<_> = payload
+            .chars()
+            .map(|c| text_chunk(&c.to_string()))
+            .collect();
+        let jail = JailedStream::builder()
+            .tool_call_parser("ergo")
+            .jail_start_sequence("<ctrl3>")
+            .jail_end_sequence("<ctrl4>")
+            .build();
+        let responses: Vec<_> = jail
+            .apply_with_finish_reason(Box::pin(stream::iter(chunks)))
+            .collect()
+            .await;
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![(
+                "edit".to_string(),
+                "{\"body\":\"café 🚀 你好\"}".to_string()
+            )]
+        );
+
+        // Named tool mismatch must not stream early or emit the wrong tool.
+        let jail_named = JailedStream::builder()
+            .tool_call_parser("ergo")
+            .jail_start_sequence("<ctrl3>")
+            .jail_end_sequence("<ctrl4>")
+            .named_tool_filter("allowed_only".to_string())
+            .build();
+        let mismatched = vec![
+            text_chunk(r#"<ctrl3>{"name":"wrong_tool","arguments":{"a":1"#),
+            text_chunk(r#"}}<ctrl4>"#),
+        ];
+        let responses_named: Vec<_> = jail_named
+            .apply_with_finish_reason(Box::pin(stream::iter(mismatched)))
+            .collect()
+            .await;
+        assert!(reassemble_tool_calls(&responses_named).is_empty());
     }
 }

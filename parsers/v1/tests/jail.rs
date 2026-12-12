@@ -5154,23 +5154,34 @@ fahrenheit
             .flat_map(|c| c.delta.tool_calls.iter().flatten())
             .collect();
 
+        let mut by_index: std::collections::BTreeMap<u32, (Option<String>, String)> =
+            std::collections::BTreeMap::new();
+        for tc in tool_calls {
+            let entry = by_index.entry(tc.index).or_default();
+            if let Some(f) = &tc.function {
+                if let Some(name) = &f.name {
+                    assert!(entry.0.is_none(), "duplicate name for index {}", tc.index);
+                    entry.0 = Some(name.clone());
+                }
+                if let Some(args) = &f.arguments {
+                    entry.1.push_str(args);
+                }
+            }
+        }
+
         assert_eq!(emitted_text.trim(), "Checking now.");
         assert!(!emitted_text.contains("<ctrl3>"));
         assert!(!emitted_text.contains("<ctrl4>"));
-        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(by_index.len(), 2);
+        assert_eq!(by_index[&0].0.as_deref(), Some("get_weather"));
+        assert_eq!(by_index[&1].0.as_deref(), Some("get_time"));
         assert_eq!(
-            tool_calls[0]
-                .function
-                .as_ref()
-                .and_then(|f| f.name.as_deref()),
-            Some("get_weather")
+            serde_json::from_str::<serde_json::Value>(&by_index[&0].1).unwrap(),
+            serde_json::json!({"city": "Paris"})
         );
         assert_eq!(
-            tool_calls[1]
-                .function
-                .as_ref()
-                .and_then(|f| f.name.as_deref()),
-            Some("get_time")
+            serde_json::from_str::<serde_json::Value>(&by_index[&1].1).unwrap(),
+            serde_json::json!({"tz": "UTC"})
         );
     }
 
