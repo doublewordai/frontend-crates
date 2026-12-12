@@ -19,7 +19,9 @@
 
 pub mod annotated;
 mod guided_stream;
-use guided_stream::{GuidedDelta, GuidedStreamCursor};
+use guided_stream::{GuidedDelta, GuidedStreamCursor, StreamedCall};
+mod kimi_k3_stream;
+use kimi_k3_stream::KimiK3StreamCursor;
 mod prefix_matcher;
 
 use async_stream::stream;
@@ -50,14 +52,54 @@ use crate::tool_calling::xml::{
     Glm47StreamBoundary, contains_glm47_tag, find_complete_tool_call_end_position_glm47,
     find_tool_call_group_end_glm47_at_eof,
 };
+use crate::tool_calling::xtml::find_tool_call_end_position_kimi_k3;
+use crate::tool_calling::xtml::kimi_k3_parser::{
+    END_OF_MSG, MESSAGE_CLOSE, SEP, SPACED_MESSAGE_CLOSE, SPACED_TOOLS_CLOSE, SPACED_TOOLS_OPEN,
+    TOOLS_CLOSE, TOOLS_OPEN,
+};
 use crate::tool_calling::{
-    ToolCallResponse, detect_tool_call_start, find_tool_call_end_position,
+    ToolCallResponse, ToolDefinition, detect_tool_call_start, find_tool_call_end_position,
     try_tool_call_parse_aggregate, try_tool_call_parse_aggregate_finalize,
 };
 
 /// Bytes in the longest GLM-4.7 tag (`</tool_call>`, `</arg_value>`), so a tag split
 /// across chunks is still seen whole.
 const GLM47_LONGEST_TAG: usize = 12;
+
+/// Bytes in the longest Kimi K3 close marker (`<|close|> message <|sep|>`), so a
+/// boundary marker split across chunks is still seen whole.
+const KIMI_K3_LONGEST_MARKER: usize = SPACED_MESSAGE_CLOSE.len();
+
+/// Incremental streaming cursor attached to a choice jail when the payload grammar
+/// allows safe forward-only emission before the outer jail closes.
+#[derive(Debug, Clone)]
+enum StreamCursor {
+    Guided(GuidedStreamCursor),
+    KimiK3(KimiK3StreamCursor),
+}
+
+impl StreamCursor {
+    fn advance(&mut self, payload: &str, out: &mut Vec<GuidedDelta>) {
+        match self {
+            Self::Guided(cursor) => cursor.advance(payload, out),
+            Self::KimiK3(cursor) => cursor.advance(payload, out),
+        }
+    }
+
+    fn streamed(&self) -> &std::collections::BTreeMap<usize, StreamedCall> {
+        match self {
+            Self::Guided(cursor) => cursor.streamed(),
+            Self::KimiK3(cursor) => cursor.streamed(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Guided(cursor) => cursor.reset(),
+            Self::KimiK3(cursor) => cursor.reset(),
+        }
+    }
+}
 
 pub use self::annotated::Annotated;
 use self::prefix_matcher::{MarkerMatcher, MatchResult};
@@ -224,10 +266,10 @@ struct ChoiceJailState {
     /// Incremental lexical progress used to decide when parser validation is
     /// worthwhile. Parser acceptance is never cached here.
     completion_progress: JailCompletionProgress,
-    /// Guided-payload cursor, present only in `Immediate` mode. Under a guided
-    /// grammar the payload's shape is already known, so calls can be released as
-    /// they arrive instead of at the closing brace.
-    guided_cursor: Option<GuidedStreamCursor>,
+    /// Incremental streaming cursor, present in `Immediate` guided mode or for
+    /// Kimi K3 XTML tool sections so large tool calls stream live instead of
+    /// buffering until the closing marker.
+    guided_cursor: Option<StreamCursor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -239,6 +281,9 @@ struct JailCompletionProgress {
     /// GLM-4.7: buffer length at the last schema-aware scan. Only a new tag can
     /// decide a call, so the buffer is scanned again only when one arrives.
     glm47_scanned_len: usize,
+    /// Kimi K3: buffer length at the last boundary scan so streaming inside a
+    /// tools section stays O(chunk) instead of rescanning the whole buffer.
+    kimi_k3_scanned_len: usize,
 }
 
 impl JailCompletionProgress {
@@ -248,6 +293,7 @@ impl JailCompletionProgress {
         self.pending_parse = None;
         self.json.reset();
         self.glm47_scanned_len = 0;
+        self.kimi_k3_scanned_len = 0;
     }
 }
 
@@ -465,7 +511,24 @@ fn stream_choice_chunk_from_template(
 
 impl ChoiceJailState {
     /// Create a new jail state for a choice
-    fn new(index: u32, starts_jailed: bool, guided: Option<&ToolChoiceFormat>) -> Self {
+    fn new(
+        index: u32,
+        starts_jailed: bool,
+        guided: Option<&ToolChoiceFormat>,
+        kimi_k3: bool,
+        tool_definitions: Option<&[ToolDefinition]>,
+        named_tool: Option<&str>,
+    ) -> Self {
+        let guided_cursor = if let Some(format) = guided {
+            Some(StreamCursor::Guided(GuidedStreamCursor::new(format)))
+        } else if kimi_k3 {
+            Some(StreamCursor::KimiK3(KimiK3StreamCursor::new(
+                tool_definitions,
+                named_tool,
+            )))
+        } else {
+            None
+        };
         Self {
             index,
             is_jailed: starts_jailed,
@@ -476,7 +539,7 @@ impl ChoiceJailState {
             emitted_tool_calls_count: 0,
             pending_reasoning_content: None,
             completion_progress: JailCompletionProgress::default(),
-            guided_cursor: guided.map(GuidedStreamCursor::new),
+            guided_cursor,
         }
     }
 
@@ -485,6 +548,9 @@ impl ChoiceJailState {
         self.accumulated_content = content;
         self.accumulated_logprobs = logprobs;
         self.completion_progress.reset();
+        if let Some(cursor) = self.guided_cursor.as_mut() {
+            cursor.reset();
+        }
     }
 
     /// Add content and logprobs to this choice's accumulation
@@ -955,6 +1021,8 @@ impl ChoiceJailState {
                     if let JailCompletion::Complete(completed) = completion {
                         self.emit_completed_jail(completed, choice, jail_stream, &mut emissions)
                             .await;
+                    } else {
+                        self.emit_guided_progress(choice, &mut emissions);
                     }
                 }
 
@@ -1179,6 +1247,9 @@ impl ChoiceJailStateCollection {
         index: u32,
         starts_jailed: bool,
         guided: Option<&ToolChoiceFormat>,
+        kimi_k3: bool,
+        tool_definitions: Option<&[ToolDefinition]>,
+        named_tool: Option<&str>,
     ) -> &mut ChoiceJailState {
         // Find the position where this index should be
         match self.states.binary_search_by_key(&index, |s| s.index) {
@@ -1188,7 +1259,14 @@ impl ChoiceJailStateCollection {
             }
             Err(insert_pos) => {
                 // Need to create new state
-                let new_state = ChoiceJailState::new(index, starts_jailed, guided);
+                let new_state = ChoiceJailState::new(
+                    index,
+                    starts_jailed,
+                    guided,
+                    kimi_k3,
+                    tool_definitions,
+                    named_tool,
+                );
                 self.states.insert(insert_pos, new_state);
                 &mut self.states[insert_pos]
             }
@@ -1348,12 +1426,14 @@ impl JailedStream {
                             };
 
                             if let Some(text) = text_content {
-                                let choice_state = choice_states
-                                    .get_or_create_state(
-                                        choice.index,
-                                        self.is_immediate(),
-                                        self.guided_format(),
-                                    );
+                                let choice_state = choice_states.get_or_create_state(
+                                    choice.index,
+                                    self.is_immediate(),
+                                    self.guided_format(),
+                                    separates_k3_reasoning,
+                                    self.tool_definitions.as_deref(),
+                                    self.named_tool_name.as_deref(),
+                                );
 
                                 if let Some(reasoning_content) = &choice.delta.reasoning_content {
                                     let pending = choice_state
@@ -1409,12 +1489,14 @@ impl JailedStream {
                             // chunk), hardcoding `false` here silently disables it for the rest
                             // of the stream — `get_or_create_state` ignores the argument on
                             // subsequent calls.
-                            let choice_state = choice_states
-                                .get_or_create_state(
-                                    choice.index,
-                                    self.is_immediate(),
-                                    self.guided_format(),
-                                );
+                            let choice_state = choice_states.get_or_create_state(
+                                choice.index,
+                                self.is_immediate(),
+                                self.guided_format(),
+                                separates_k3_reasoning,
+                                self.tool_definitions.as_deref(),
+                                self.named_tool_name.as_deref(),
+                            );
                             // Also track stream finish reason from content-less final chunks
                             // (e.g. finish_reason=Stop arriving in a chunk with content=None) so
                             // the Immediate-mode finalize path can emit the correct finish_reason.
@@ -1903,6 +1985,66 @@ impl JailedStream {
                         Glm47StreamBoundary::Undecided => return JailCompletion::Incomplete,
                         Glm47StreamBoundary::NotACall => {}
                     }
+                }
+
+                // Kimi K3 XTML spans are structurally delimited: scan only the
+                // newly appended tail for a close/terminator marker, then let
+                // `find_tool_call_end_position_kimi_k3` decide completion without
+                // invoking `try_tool_call_parse_kimi_k3` on every chunk.
+                if let Some(ParserConfig::KimiK3(kimi_k3_config)) = self
+                    .tool_call_parser
+                    .as_deref()
+                    .and_then(|parser| get_tool_parser_map().get(parser))
+                    .map(|config| &config.parser_config)
+                {
+                    let tail_start = progress
+                        .kimi_k3_scanned_len
+                        .min(accumulated_content.len())
+                        .saturating_sub(KIMI_K3_LONGEST_MARKER - 1);
+                    let tail_start = (0..=tail_start)
+                        .rev()
+                        .find(|&i| accumulated_content.is_char_boundary(i))
+                        .unwrap_or(0);
+                    let first_scan = progress.kimi_k3_scanned_len == 0;
+                    progress.kimi_k3_scanned_len = accumulated_content.len();
+
+                    if !first_scan {
+                        let tail = &accumulated_content[tail_start..];
+                        let in_tools_section = accumulated_content.starts_with(TOOLS_OPEN)
+                            || accumulated_content.starts_with(SPACED_TOOLS_OPEN);
+                        let has_boundary = if in_tools_section {
+                            tail.contains(TOOLS_CLOSE)
+                                || tail.contains(SPACED_TOOLS_CLOSE)
+                                || tail.contains(MESSAGE_CLOSE)
+                                || tail.contains(SPACED_MESSAGE_CLOSE)
+                                || tail.contains(END_OF_MSG)
+                        } else {
+                            tail.contains(SEP) || tail.contains(END_OF_MSG)
+                        };
+                        if !has_boundary {
+                            return JailCompletion::Incomplete;
+                        }
+                    }
+
+                    return match find_tool_call_end_position_kimi_k3(
+                        accumulated_content,
+                        kimi_k3_config,
+                    ) {
+                        Some(split_pos) => {
+                            let marker_parse_result = match self
+                                .parse_marker_tool_calls(&accumulated_content[..split_pos])
+                                .await
+                            {
+                                Ok(parsed) if !parsed.0.is_empty() => Some(Ok(parsed)),
+                                _ => None,
+                            };
+                            JailCompletion::Complete(CompletedJail {
+                                split_pos,
+                                marker_parse_result,
+                            })
+                        }
+                        None => JailCompletion::Incomplete,
+                    };
                 }
 
                 if let Some(parsed) = progress.pending_parse.take() {
@@ -3056,6 +3198,39 @@ mod tests {
         tool_calls
     }
 
+    /// Reassemble streamed tool-call deltas by `tc.index`, returning `(name, full_arguments)`
+    /// in index order.
+    fn reassemble_tool_calls(
+        responses: &[Annotated<CreateChatCompletionStreamResponse>],
+    ) -> Vec<(String, String)> {
+        let mut by_index: std::collections::BTreeMap<u32, (String, String)> =
+            std::collections::BTreeMap::new();
+        for resp in responses {
+            if let Some(ref data) = resp.data {
+                for choice in &data.choices {
+                    if let Some(ref tcs) = choice.delta.tool_calls {
+                        for tc in tcs {
+                            let entry = by_index
+                                .entry(tc.index)
+                                .or_insert_with(|| (String::new(), String::new()));
+                            if let Some(ref func) = tc.function {
+                                if let Some(ref name) = func.name
+                                    && !name.is_empty()
+                                {
+                                    entry.0 = name.clone();
+                                }
+                                if let Some(ref args) = func.arguments {
+                                    entry.1.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        by_index.into_values().collect()
+    }
+
     fn named_choice(name: &str) -> dynamo_protocols::types::ChatCompletionToolChoiceOption {
         dynamo_protocols::types::ChatCompletionToolChoiceOption::Named(
             dynamo_protocols::types::ChatCompletionNamedToolChoice {
@@ -3094,7 +3269,7 @@ mod tests {
         )
         .collect()
         .await;
-        collect_tool_calls(&responses)
+        reassemble_tool_calls(&responses)
     }
 
     #[tokio::test]
@@ -3115,7 +3290,7 @@ mod tests {
             )
             .collect()
             .await;
-            let calls = collect_tool_calls(&responses);
+            let calls = reassemble_tool_calls(&responses);
             assert_eq!(
                 calls,
                 vec![("Bash".to_string(), r#"{"city":"Berlin"}"#.to_string())]
@@ -3494,7 +3669,7 @@ mod tests {
                 "split at byte {split}"
             );
             assert_eq!(
-                collect_tool_calls(&responses),
+                reassemble_tool_calls(&responses),
                 vec![("calc".to_string(), r#"{"x":5}"#.to_string())],
                 "split at byte {split}"
             );
@@ -3538,6 +3713,186 @@ mod tests {
 
         assert_eq!(collect_text_content(&responses), "answer");
         assert!(collect_tool_calls(&responses).is_empty());
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_streams_arguments_incrementally_before_tools_close() {
+        let large_body = "line one \"quoted\"\\n".repeat(40);
+        let prefix_chunks = vec![
+            text_chunk("<|open|>tools<|sep|>"),
+            text_chunk("<|open|>call tool=\"write_file\" index=\"1\"<|sep|>"),
+            text_chunk("<|open|>argument key=\"path\" type=\"string\"<|sep|>src/main.rs"),
+            text_chunk("<|close|>argument<|sep|>"),
+            text_chunk("<|open|>argument key=\"content\" type=\"string\"<|sep|>"),
+            text_chunk(&large_body[..200]),
+            text_chunk(&large_body[200..400]),
+        ];
+        let suffix_chunks = vec![
+            text_chunk(&large_body[400..]),
+            text_chunk("<|close|>argument<|sep|>"),
+            text_chunk("<|open|>argument key=\"meta\" type=\"object\"<|sep|>"),
+            text_chunk("{ \"mode\" : 644, \"tags\" : [\"a\", \"b\"], \"nested\" : "),
+            text_chunk("{ \"ok\" : true, \"note\" : \"keep spaces\" } }"),
+            text_chunk("<|close|>argument<|sep|>"),
+            text_chunk("<|open|>argument key=\"count\" type=\"number\"<|sep|>42"),
+            text_chunk("<|close|>argument<|sep|><|close|>call<|sep|>"),
+            text_chunk("<|open|>call tool=\"raw_tool\" index=\"2\"<|sep|>"),
+            text_chunk(
+                "<|open|>json<|sep|>{\"raw\": \"payload with enough bytes to stream early\"}",
+            ),
+            text_chunk("<|close|>json<|sep|><|close|>call<|sep|>"),
+            text_chunk("<|open|>call tool=\"ping\" index=\"3\"<|sep|><|close|>call<|sep|>"),
+            text_chunk("<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"),
+            terminal_chunk(),
+        ];
+
+        // Prove deltas are emitted while still inside `<|open|>tools<|sep|>` (before close arrives).
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut output = Box::pin(apply_tool_calling_jail(
+            Some("kimi_k3".to_string()),
+            None,
+            None,
+            false,
+            rx,
+        ));
+
+        for chunk in prefix_chunks {
+            tx.unbounded_send(chunk).unwrap();
+        }
+        let mut emitted_before_close = Vec::new();
+        while let Ok(Some(resp)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), output.next()).await
+        {
+            emitted_before_close.push(resp);
+        }
+        let partial_calls = reassemble_tool_calls(&emitted_before_close);
+        assert_eq!(
+            partial_calls.len(),
+            1,
+            "expected incremental deltas before <|close|>tools<|sep|>, got {emitted_before_close:?}"
+        );
+        assert_eq!(partial_calls[0].0, "write_file");
+        assert!(
+            partial_calls[0]
+                .1
+                .starts_with(r#"{"path":"src/main.rs","content":""#),
+            "unexpected partial arguments: {}",
+            partial_calls[0].1
+        );
+        assert!(
+            partial_calls[0].1.len() > 200,
+            "expected streamed content bytes before close, got len {}",
+            partial_calls[0].1.len()
+        );
+
+        // Now send the remainder of the stream and verify exact reassembled JSON and single ID per call.
+        for chunk in suffix_chunks {
+            tx.unbounded_send(chunk).unwrap();
+        }
+        drop(tx);
+
+        let mut all_responses = emitted_before_close;
+        while let Some(resp) = output.next().await {
+            all_responses.push(resp);
+        }
+
+        let expected_first_args = format!(
+            r#"{{"path":"src/main.rs","content":{},"meta":{{"mode":644,"tags":["a","b"],"nested":{{"ok":true,"note":"keep spaces"}}}},"count":42}}"#,
+            serde_json::to_string(&large_body).unwrap()
+        );
+        let reassembled = reassemble_tool_calls(&all_responses);
+        assert_eq!(
+            reassembled,
+            vec![
+                ("write_file".to_string(), expected_first_args),
+                (
+                    "raw_tool".to_string(),
+                    r#"{"raw": "payload with enough bytes to stream early"}"#.to_string()
+                ),
+                ("ping".to_string(), "{}".to_string()),
+            ]
+        );
+
+        let mut ids_per_index: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        for resp in &all_responses {
+            if let Some(ref data) = resp.data {
+                for choice in &data.choices {
+                    if let Some(ref tcs) = choice.delta.tool_calls {
+                        for tc in tcs {
+                            if tc.id.is_some() {
+                                *ids_per_index.entry(tc.index).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ids_per_index.into_iter().collect::<Vec<_>>(),
+            vec![(0, 1), (1, 1), (2, 1)]
+        );
+        assert_eq!(collect_text_content(&all_responses), "");
+        let finish_reasons: Vec<_> = all_responses
+            .iter()
+            .filter_map(|r| r.data.as_ref())
+            .flat_map(|d| &d.choices)
+            .filter_map(|c| c.finish_reason)
+            .collect();
+        assert_eq!(finish_reasons, vec![FinishReason::ToolCalls]);
+    }
+
+    struct KimiIncompleteWarnings(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KimiIncompleteWarnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(field.name());
+                    self.0.push('=');
+                    self.0.push_str(&format!("{value:?} "));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            if fields.0.contains("kimi_k3_incomplete_tools") {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_streaming_emits_zero_incomplete_tools_warnings() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber =
+            tracing_subscriber::registry().with(KimiIncompleteWarnings(warnings.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let payload = kimi_k3_tool_call("Bash");
+        let chunks: Vec<_> = payload
+            .chars()
+            .map(|ch| text_chunk(&ch.to_string()))
+            .collect();
+        let responses = apply_kimi_k3(chunks).await;
+        assert_eq!(
+            reassemble_tool_calls(&responses),
+            vec![("Bash".to_string(), r#"{"city":"Berlin"}"#.to_string())]
+        );
+        assert_eq!(
+            warnings.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Kimi K3 streaming should not invoke buffered parser or log kimi_k3_incomplete_tools before close"
+        );
     }
 
     /// Helper: build a single-choice stream chunk with text content and logprobs

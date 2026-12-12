@@ -77,14 +77,14 @@ pub(crate) const JAIL_BOUNDARIES: [&str; 14] = [
 /// form for narrow defense in depth.
 pub(crate) const SPACED_RESPONSE_OPEN: &str = "<|open|> response <|sep|>";
 pub(crate) const SPACED_RESPONSE_CLOSE: &str = "<|close|> response <|sep|>";
-const SPACED_TOOLS_OPEN: &str = "<|open|> tools <|sep|>";
-const SPACED_CALL_OPEN_PREFIX: &str = "<|open|> call";
-const SPACED_ARGUMENT_OPEN_PREFIX: &str = "<|open|> argument";
-const SPACED_JSON_OPEN_PREFIX: &str = "<|open|> json";
-const SPACED_MESSAGE_OPEN_PREFIX: &str = "<|open|> message";
-const SPACED_ARGUMENT_CLOSE: &str = "<|close|> argument <|sep|>";
-const SPACED_JSON_CLOSE: &str = "<|close|> json <|sep|>";
-const SPACED_CALL_CLOSE: &str = "<|close|> call <|sep|>";
+pub(crate) const SPACED_TOOLS_OPEN: &str = "<|open|> tools <|sep|>";
+pub(crate) const SPACED_CALL_OPEN_PREFIX: &str = "<|open|> call";
+pub(crate) const SPACED_ARGUMENT_OPEN_PREFIX: &str = "<|open|> argument";
+pub(crate) const SPACED_JSON_OPEN_PREFIX: &str = "<|open|> json";
+pub(crate) const SPACED_MESSAGE_OPEN_PREFIX: &str = "<|open|> message";
+pub(crate) const SPACED_ARGUMENT_CLOSE: &str = "<|close|> argument <|sep|>";
+pub(crate) const SPACED_JSON_CLOSE: &str = "<|close|> json <|sep|>";
+pub(crate) const SPACED_CALL_CLOSE: &str = "<|close|> call <|sep|>";
 pub(crate) const SPACED_TOOLS_CLOSE: &str = "<|close|> tools <|sep|>";
 pub(crate) const SPACED_MESSAGE_CLOSE: &str = "<|close|> message <|sep|>";
 
@@ -549,7 +549,7 @@ fn parse_call_body(body: &str) -> Option<String> {
     Some(output)
 }
 
-fn encode_argument_value(arg_type: &str, raw: &str) -> String {
+pub(crate) fn encode_argument_value(arg_type: &str, raw: &str) -> String {
     if arg_type == "string" {
         return serde_json::to_string(raw).expect("serializing a Rust string cannot fail");
     }
@@ -587,7 +587,7 @@ fn compact_json_lexically(raw: &str) -> String {
     output
 }
 
-fn parse_attrs(input: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn parse_attrs(input: &str) -> Option<Vec<(String, String)>> {
     let mut attrs = Vec::new();
     let mut cursor = 0usize;
     while cursor < input.len() {
@@ -618,7 +618,7 @@ fn unescape_attr(value: &str) -> String {
     value.replace("&quot;", "\"").replace("&amp;", "&")
 }
 
-fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(crate) fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     attrs
         .iter()
         .find(|(name, _)| name == key)
