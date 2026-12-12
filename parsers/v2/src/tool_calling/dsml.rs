@@ -472,6 +472,31 @@ fn parse_invoke_header(s: &str) -> Option<(String, usize)> {
     Some((name, header_len))
 }
 
+fn find_header_close(text: &str) -> Option<usize> {
+    let mut in_quote = false;
+    for (offset, ch) in text.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+        } else if ch == '>' && !in_quote {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn parse_non_string_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return value;
+    }
+    match trimmed {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        "None" => Value::Null,
+        _ => Value::String(trimmed.to_string()),
+    }
+}
+
 fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
     let mut params = Map::new();
     let mut cursor = 0;
@@ -486,7 +511,7 @@ fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
         };
         let name = after_name_quote[..name_end].trim();
         let attrs_start = start + 1 + name_end + 1;
-        let Some(header_end_rel) = body[attrs_start..].find('>') else {
+        let Some(header_end_rel) = find_header_close(&body[attrs_start..]) else {
             break;
         };
         let attrs = &body[attrs_start..attrs_start + header_end_rel];
@@ -495,11 +520,13 @@ fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
             break;
         };
         let raw_value = &body[value_start..value_start + value_end_rel];
-        let value = if attrs.contains(r#"string="true""#) {
+        let is_string = attrs.contains(r#"string="true""#)
+            || attrs.contains("string='true'")
+            || attrs.contains("string=true");
+        let value = if is_string {
             Value::String(raw_value.to_string())
         } else {
-            let raw_value = raw_value.trim();
-            serde_json::from_str(raw_value).unwrap_or_else(|_| Value::String(raw_value.to_string()))
+            parse_non_string_value(raw_value)
         };
         params.insert(name.to_string(), value);
         cursor = value_start + value_end_rel + PARAMETER_END.len();
@@ -724,6 +751,37 @@ mod tests {
         assert_eq!(
             result.coalesce_calls().calls[0].arguments,
             r#"{"cmd":"before</｜DSML｜invoke>after"}"#
+        );
+    }
+
+    #[test]
+    fn parse_parameters_handles_python_literals_and_quote_aware_attrs() {
+        let input = concat!(
+            "<｜DSML｜tool_calls>",
+            "<｜DSML｜invoke name=\"configure\">",
+            "<｜DSML｜parameter name=\"flag\" string=\"false\">True</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"disabled\" string=\"false\">False</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"empty\" string=\"false\">None</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"code\" meta=\"a>b\" string='true'>  indented\n</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"unquoted\" string=true>ok</｜DSML｜parameter>",
+            "</｜DSML｜invoke>",
+            "</｜DSML｜tool_calls>",
+        );
+        let mut parser = DeepSeekV4ToolStreamParser::new();
+        let mut result = parser.push(input).expect("push");
+        result.append(parser.finish().expect("finish"));
+        let calls = result.coalesce_calls().calls;
+        assert_eq!(calls.len(), 1);
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "flag": true,
+                "disabled": false,
+                "empty": null,
+                "code": "  indented\n",
+                "unquoted": "ok"
+            })
         );
     }
 }

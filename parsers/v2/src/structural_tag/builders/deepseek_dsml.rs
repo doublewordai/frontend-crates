@@ -212,7 +212,8 @@ mod tests {
                                 "type": "json_schema",
                                 "json_schema": tools[1].parameters,
                                 "style": "deepseek_xml",
-                                "max_whitespace_cnt": 2
+                                "max_whitespace_cnt": 2,
+                                "excludes": ["</｜"]
                             },
                             "end": "</｜DSML｜invoke>\n"
                         }],
@@ -288,7 +289,8 @@ mod tests {
                                         "type": "json_schema",
                                         "json_schema": true,
                                         "style": "deepseek_xml",
-                                        "max_whitespace_cnt": 2
+                                        "max_whitespace_cnt": 2,
+                                        "excludes": ["</｜"]
                                     },
                                     "end": "</｜DSML｜invoke>\n"
                                 },
@@ -299,7 +301,8 @@ mod tests {
                                         "type": "json_schema",
                                         "json_schema": tools[1].parameters,
                                         "style": "deepseek_xml",
-                                        "max_whitespace_cnt": 2
+                                        "max_whitespace_cnt": 2,
+                                        "excludes": ["</｜"]
                                     },
                                     "end": "</｜DSML｜invoke>\n"
                                 }
@@ -352,6 +355,32 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn v4_skips_closing_excludes_when_schema_has_length_bounds() {
+        let tools = [crate::Tool {
+            name: "bounded".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {"q": {"type": "string", "minLength": 1}}
+            }),
+            strict: Some(true),
+        }];
+        let actual = build(
+            &DEEPSEEK_DSML,
+            StructuralTagToolChoice::Named("bounded"),
+            &tools,
+            Some(true),
+            StructuralTagSchemaMode::Strict,
+            false,
+        );
+
+        let content = &actual["format"]["content"]["tags"][0]["content"];
+        assert_eq!(content["style"], "deepseek_xml");
+        assert_eq!(content["max_whitespace_cnt"], 2);
+        assert!(content.get("excludes").is_none());
     }
 
     #[test]

@@ -119,15 +119,18 @@ pub(crate) struct OrFormat {
     pub elements: Vec<Format>,
 }
 
-/// Reserve V4.1 closing-control prefixes in tool-argument strings. A final-response
+/// Reserve DSML closing-control prefixes (`</｜`) in tool-argument strings for both
+/// DeepSeek V4 (`deepseek_xml`) and V4.1 (`deepseek_v4_1_xml`). A final-response
 /// JSON schema has `Json` style and must not inherit this restriction. A tool schema
 /// that declares `minLength`/`maxLength` stays unguarded: XGrammar drops those bounds
 /// while `excludes` is active (mlc-ai/xgrammar#912).
 pub(super) fn reserve_v41_closing_prefix(format: &mut Format) {
     match format {
         Format::JsonSchema(schema) => {
-            if matches!(schema.style, JsonSchemaStyle::DeepseekV41Xml)
-                && !declares_length_bounds(&schema.json_schema)
+            if matches!(
+                schema.style,
+                JsonSchemaStyle::DeepseekV41Xml | JsonSchemaStyle::DeepseekXml
+            ) && !declares_length_bounds(&schema.json_schema)
             {
                 schema.excludes.push("</｜".to_string());
             }
