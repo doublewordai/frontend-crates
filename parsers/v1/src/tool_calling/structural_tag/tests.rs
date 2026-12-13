@@ -444,6 +444,7 @@ fn dsml_required_builds_nested_structure() {
     assert_eq!(invoke_tags[0]["end"], "</｜DSML｜invoke>\n");
     assert_eq!(invoke_tags[0]["content"]["type"], "json_schema");
     assert_eq!(invoke_tags[0]["content"]["style"], "deepseek_xml");
+    assert_eq!(invoke_tags[0]["content"]["max_whitespace_cnt"], 2);
 
     assert_eq!(
         invoke_tags[1]["begin"],
@@ -575,6 +576,7 @@ fn deepseek_v4_config_builds_tool_calls_block() {
     );
     assert_eq!(invoke_tags[0]["end"], "</｜DSML｜invoke>\n");
     assert_eq!(invoke_tags[0]["content"]["style"], "deepseek_xml");
+    assert_eq!(invoke_tags[0]["content"]["max_whitespace_cnt"], 2);
 }
 
 #[test]
@@ -695,6 +697,7 @@ fn ergo_config_builds_token_triggered_tags_for_auto_required_and_named() {
         );
         assert_eq!(seq[1]["type"], "json_schema");
         assert_eq!(seq[1]["style"], "json");
+        assert_eq!(seq[1]["max_whitespace_cnt"], 2);
         assert_eq!(seq[2], json!({"type": "const_string", "value": "}"}));
     }
 
