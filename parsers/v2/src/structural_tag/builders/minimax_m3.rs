@@ -41,7 +41,7 @@ impl MiniMaxM3Format {
                     json_schema: resolve_tool_schema(tool, policy.schema_mode),
                     style: JsonSchemaStyle::MinimaxM3Xml,
                     any_order: tool_arguments_any_order,
-                    max_whitespace_cnt: None,
+                    max_whitespace_cnt: Some(2),
                     excludes: Vec::new(),
                 })),
                 end: INVOKE_END.to_string(),
@@ -146,7 +146,8 @@ mod tests {
                                 "content": {
                                     "type": "json_schema",
                                     "json_schema": tools[1].parameters,
-                                    "style": "minimax_m3_xml"
+                                    "style": "minimax_m3_xml",
+                                    "max_whitespace_cnt": 2
                                 },
                                 "end": "]<]minimax[>[</invoke>\n"
                             }

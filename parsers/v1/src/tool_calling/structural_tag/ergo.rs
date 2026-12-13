@@ -68,7 +68,7 @@ pub(crate) fn build_ergo(
                         Format::JsonSchema(JsonSchemaFormat {
                             json_schema: resolve_tool_schema(tool, strict_schema),
                             style: JsonSchemaStyle::Json,
-                            max_whitespace_cnt: None,
+                            max_whitespace_cnt: Some(2),
                         }),
                         Format::ConstString(ConstStringFormat {
                             value: "}".to_string(),
