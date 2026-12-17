@@ -31,6 +31,7 @@ use crate::tool_calling::scan::{
 use crate::tool_calling::v1core::{ToolDefinition, XmlParserConfig, try_tool_call_parse_xml};
 
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
+use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
 
 const BLOCK_START: &str = "<minimax:tool_call>";
 const BLOCK_END: &str = "</minimax:tool_call>";
@@ -99,8 +100,10 @@ impl InvokeEmitter for M2Emitter {
         let Some(call) = calls.into_iter().next() else {
             return Ok(None);
         };
-        let arguments =
-            reorder_arguments(&call.function.arguments, &source_parameter_order(invoke));
+        let arguments = reorder_arguments(
+            &call.function.arguments,
+            &source_parameter_order(invoke, &call.function.name, &self.tools),
+        );
         Ok(Some(ToolCallDelta {
             tool_index,
             name: Some(call.function.name),
@@ -151,7 +154,11 @@ impl ToolParser for MiniMaxM2ToolStreamParser {
 }
 
 /// Parameter names in the order they appear in an invoke block.
-fn source_parameter_order(function: &str) -> Vec<String> {
+fn source_parameter_order(
+    function: &str,
+    function_name: &str,
+    tools: &[ToolDefinition],
+) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = function[cursor..].find(PARAMETER_START) {
@@ -164,7 +171,9 @@ fn source_parameter_order(function: &str) -> Vec<String> {
         let Some(name_end) = after_quote.find('"') else {
             break;
         };
-        let name = after_quote[..name_end].trim();
+        let name = resolve_parameter_key(&after_quote[..name_end], |key| {
+            v1_tool_declares_parameter(Some(tools), function_name, key)
+        });
         if !name.is_empty() {
             names.push(name.to_string());
         }
@@ -428,5 +437,53 @@ mod tests {
             "orphan close leaked into normal_text: {}",
             out.normal_text
         );
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys_streaming() {
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let chunks = [
+            "<minimax:tool_call><invoke name=\"emit\"><parameter name=\" pad ",
+            "\">spaced</parameter><parameter name=\"a\n",
+            "b\">multiline</parameter></invoke></minimax:tool_call>",
+        ];
+        for tool_slice in [tools.as_slice(), &[]] {
+            let out = parse_chunks(tool_slice, &chunks).coalesce_calls();
+            assert_eq!(out.calls.len(), 1);
+            assert_eq!(
+                out.calls[0].arguments,
+                r#"{" pad ":"spaced","a\nb":"multiline"}"#
+            );
+        }
+
+        // Sloppy `<parameter name=" query ">` still resolves to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &sloppy_tools,
+            &["<minimax:tool_call><invoke name=\"search\"><parameter name=\" query \">rust</parameter></invoke></minimax:tool_call>"],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].arguments, r#"{"query":"rust"}"#);
     }
 }

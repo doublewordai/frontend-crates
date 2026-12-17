@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
+
 use super::super::ToolDefinition;
 use super::super::config::Glm47ParserConfig;
 use super::parsed_value::{ParsedValue, coerce_integer_literal};
@@ -646,7 +648,10 @@ fn parse_tool_call_block(
     let regex = Regex::new(&pattern).map_err(BlockError::Pattern)?;
 
     for cap in regex.captures_iter(args_section) {
-        let key = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let raw_key = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let key = resolve_parameter_key(raw_key, |k| {
+            v1_tool_declares_parameter(tools, &function_name, k)
+        });
         let raw_value = cap.get(2).map(|m| m.as_str()).unwrap_or("");
 
         if !key.is_empty() {

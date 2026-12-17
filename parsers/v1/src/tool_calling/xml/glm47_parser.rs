@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::super::ToolDefinition;
 use super::super::config::Glm47ParserConfig;
+use super::super::{ToolDefinition, resolve_parameter_key, tool_declares_parameter};
 use super::OrderedArguments;
 use super::parsed_value::{ParsedValue, coerce_integer_literal, is_integer_literal};
 use super::response::{CalledFunction, ToolCallResponse, ToolCallType};
@@ -1104,8 +1104,10 @@ impl<'a> Glm47Scanner<'a> {
         let repeated = given.contains(&key);
         match declared {
             Some(properties) if properties.contains_key(key) && !repeated => Some(Strength::Strong),
+            Some(properties) if properties.contains_key(key) => Some(Strength::Weak),
             None if !repeated && is_plausible_tool_name(key) => Some(Strength::Strong),
-            _ if is_plausible_tool_name(key) => Some(Strength::Weak),
+            None if !key.is_empty() => Some(Strength::Weak),
+            _ if is_plausible_tool_name(key.trim()) => Some(Strength::Weak),
             _ => None,
         }
     }
@@ -1164,7 +1166,7 @@ impl<'a> Glm47Scanner<'a> {
                 (None, _) | (_, None) => return Scan::Undecided,
                 _ => return Scan::Unparsed,
             }
-            let (key, value_start) = match self.key_then_value(pos) {
+            let (key, value_start) = match self.key_then_value(name, pos) {
                 Ok(found) => found,
                 Err(true) => return Scan::Undecided,
                 Err(false) => return Scan::Unparsed,
@@ -1183,14 +1185,16 @@ impl<'a> Glm47Scanner<'a> {
 
     /// `<arg_key>KEY</arg_key>` at `pos`, optional whitespace, then `<arg_value>`: the key
     /// and where the value starts. `Err(true)` when undecided, `Err(false)` when malformed.
-    fn key_then_value(&self, pos: usize) -> Result<(&'a str, usize), bool> {
+    fn key_then_value(&self, tool: &str, pos: usize) -> Result<(&'a str, usize), bool> {
         let key_start = pos + self.config.arg_key_start.len();
         let key_end = match self.next_tag(key_start) {
             Some((at, Tag::KeyEnd)) => at,
             Some(_) => return Err(false),
             None => return Err(!self.at_eof),
         };
-        let key = self.text[key_start..key_end].trim();
+        let key = resolve_parameter_key(&self.text[key_start..key_end], |k| {
+            tool_declares_parameter(self.tools, tool, k)
+        });
         if key.is_empty() {
             return Err(false);
         }
@@ -1255,7 +1259,7 @@ impl<'a> Glm47Scanner<'a> {
             self.tag_at(pos, Tag::KeyStart),
             self.tag_at(pos, Tag::CallEnd),
         ) {
-            (Some(true), _) => match self.key_then_value(pos) {
+            (Some(true), _) => match self.key_then_value(tool, pos) {
                 Ok((key, _)) => match self.key_strength(tool, key, given) {
                     Some(strength) => Continuation::Structural(strength),
                     None => Continuation::Literal,
@@ -1515,7 +1519,9 @@ fn parse_tool_call_block(
         .captures_iter(args_section)
         .map(|cap| {
             (
-                cap.get(1).map(|m| m.as_str().trim()).unwrap_or(""),
+                resolve_parameter_key(cap.get(1).map(|m| m.as_str()).unwrap_or(""), |key| {
+                    tool_declares_parameter(tools, &function_name, key)
+                }),
                 cap.get(2).map(|m| m.as_str()).unwrap_or(""),
             )
         })
@@ -3012,5 +3018,71 @@ mod tests {
                 message.len()
             );
         }
+    }
+
+    #[test]
+    fn test_glm47_preserves_whitespace_and_newline_parameter_keys() {
+        let config = get_test_config();
+        let tools = vec![ToolDefinition {
+            name: "emit".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>emit",
+            "<arg_key> pad </arg_key><arg_value>spaced</arg_value>",
+            "<arg_key>a\nb</arg_key><arg_value>multiline</arg_value>",
+            "</tool_call>",
+        );
+
+        // Schema-aware path preserves exact declared keys.
+        let (calls, _) = parse_with(input, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "emit".to_string(),
+                serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+            )]
+        );
+
+        // Schema-less path also preserves both keys cleanly.
+        let (calls_no_schema, _) = try_tool_call_parse_glm47(input, &config, None).unwrap();
+        assert_eq!(calls_no_schema.len(), 1);
+        let args_no_schema: Value =
+            serde_json::from_str(&calls_no_schema[0].function.arguments).unwrap();
+        assert_eq!(
+            args_no_schema,
+            serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+        );
+
+        // Streaming boundary scanner recognizes declared whitespace/newline keys.
+        assert_eq!(
+            find_tool_call_group_end_glm47_at_eof(input, &config, Some(&tools)),
+            Some(input.len())
+        );
+
+        // Sloppy `<arg_key> query </arg_key>` still resolves to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            })),
+            strict: None,
+        }];
+        let sloppy_input =
+            "<tool_call>search<arg_key> query </arg_key><arg_value>rust</arg_value></tool_call>";
+        let (calls, _) = parse_with(sloppy_input, &sloppy_tools);
+        assert_eq!(
+            calls,
+            [("search".to_string(), serde_json::json!({"query": "rust"}))]
+        );
     }
 }

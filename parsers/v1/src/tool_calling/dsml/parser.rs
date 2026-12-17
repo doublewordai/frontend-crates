@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::super::config::{DSML_BLOCK_SEPARATOR, DsmlParserConfig};
 use super::super::response::{CalledFunction, ToolCallResponse, ToolCallType};
+use super::super::{ToolDefinition, resolve_parameter_key, tool_declares_parameter};
 
 /// DeepSeek V3.2 / V4 use DSML (DeepSeek Markup Language) format for tool calls.
 /// V3.2 wraps calls in `<｜DSML｜function_calls>`; V4 wraps them in
@@ -94,6 +95,14 @@ pub fn try_tool_call_parse_dsml(
     message: &str,
     config: &DsmlParserConfig,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, Option<String>)> {
+    try_tool_call_parse_dsml_with_tools(message, config, None)
+}
+
+pub(crate) fn try_tool_call_parse_dsml_with_tools(
+    message: &str,
+    config: &DsmlParserConfig,
+    tools: Option<&[ToolDefinition]>,
+) -> anyhow::Result<(Vec<ToolCallResponse>, Option<String>)> {
     let trimmed = message.trim();
 
     // Early exit if no content
@@ -107,7 +116,7 @@ pub fn try_tool_call_parse_dsml(
             if marker_tail.starts_with(config.invoke_start_prefix.as_str())
                 && (marker_tail.contains(config.block_end.as_str()) || config.allow_eof_recovery)
             {
-                let tool_calls = extract_invokes(marker_tail, config)?;
+                let tool_calls = extract_invokes(marker_tail, config, tools)?;
                 if !tool_calls.is_empty() {
                     tracing::warn!(
                         why = "bare_invoke_recovery",
@@ -135,7 +144,7 @@ pub fn try_tool_call_parse_dsml(
 
     // Extract tool calls blocks. Finalize paths can opt into EOF recovery so
     // a missing outer block end still yields any complete inner invokes.
-    let tool_calls = extract_tool_calls(trimmed, config)?;
+    let tool_calls = extract_tool_calls(trimmed, config, tools)?;
 
     // Whether or not invokes parsed, normal_text is the prefix before the
     // first block_start — mirrors vLLM's success path. On no-invokes the
@@ -203,6 +212,7 @@ fn first_orphan_dsml_marker_index(text: &str, config: &DsmlParserConfig) -> Opti
 fn extract_tool_calls(
     text: &str,
     config: &DsmlParserConfig,
+    tools: Option<&[ToolDefinition]>,
 ) -> anyhow::Result<Vec<ToolCallResponse>> {
     let mut tool_calls = Vec::new();
     let mut cursor = 0;
@@ -210,7 +220,7 @@ fn extract_tool_calls(
     while cursor < text.len() {
         let Some(rel_start) = text[cursor..].find(config.block_start.as_str()) else {
             if let Some((_, mut recovered)) =
-                recover_orphan_invokes_in_span(&text[cursor..], config)?
+                recover_orphan_invokes_in_span(&text[cursor..], config, tools)?
             {
                 tool_calls.append(&mut recovered);
             }
@@ -218,7 +228,7 @@ fn extract_tool_calls(
         };
         let abs_start = cursor + rel_start;
         if let Some((_, mut recovered)) =
-            recover_orphan_invokes_in_span(&text[cursor..abs_start], config)?
+            recover_orphan_invokes_in_span(&text[cursor..abs_start], config, tools)?
         {
             tool_calls.append(&mut recovered);
         }
@@ -238,7 +248,7 @@ fn extract_tool_calls(
                 break;
             };
 
-        let invokes = extract_invokes(block, config)?;
+        let invokes = extract_invokes(block, config, tools)?;
         tool_calls.extend(invokes);
 
         cursor = next_cursor;
@@ -250,6 +260,7 @@ fn extract_tool_calls(
 fn recover_orphan_invokes_in_span(
     span: &str,
     config: &DsmlParserConfig,
+    tools: Option<&[ToolDefinition]>,
 ) -> anyhow::Result<Option<(String, Vec<ToolCallResponse>)>> {
     let Some(marker_idx) = first_orphan_dsml_marker_index(span, config) else {
         return Ok(None);
@@ -262,7 +273,7 @@ fn recover_orphan_invokes_in_span(
         return Ok(None);
     }
 
-    let tool_calls = extract_invokes(marker_tail, config)?;
+    let tool_calls = extract_invokes(marker_tail, config, tools)?;
     if tool_calls.is_empty() {
         return Ok(None);
     }
@@ -284,6 +295,7 @@ fn recover_orphan_invokes_in_span(
 fn extract_invokes(
     block: &str,
     config: &DsmlParserConfig,
+    tools: Option<&[ToolDefinition]>,
 ) -> anyhow::Result<Vec<ToolCallResponse>> {
     let mut invokes = Vec::new();
 
@@ -303,7 +315,7 @@ fn extract_invokes(
             let invoke_content = content_match.as_str();
 
             // Parse parameters from invoke content
-            let parameters = parse_parameters(invoke_content, config)?;
+            let parameters = parse_parameters(invoke_content, &function_name, config, tools)?;
 
             // Create tool call response
             let arguments_json = serde_json::to_string(&parameters)?;
@@ -330,7 +342,9 @@ fn extract_invokes(
 /// Parse parameters from invoke content
 fn parse_parameters(
     content: &str,
+    function_name: &str,
     config: &DsmlParserConfig,
+    tools: Option<&[ToolDefinition]>,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     let mut parameters = serde_json::Map::new();
 
@@ -351,7 +365,12 @@ fn parse_parameters(
 
     for param_match in param_regex.captures_iter(content) {
         if let (Some(name_match), Some(value_match)) = (param_match.get(1), param_match.get(3)) {
-            let param_name = name_match.as_str().trim();
+            let param_name = resolve_parameter_key(name_match.as_str(), |key| {
+                tool_declares_parameter(tools, function_name, key)
+            });
+            if param_name.is_empty() {
+                continue;
+            }
             let raw_value = value_match.as_str();
 
             // Parse value based on string attribute (if present).
@@ -1412,5 +1431,71 @@ mod tests {
         assert_eq!(args["dry_run"], true);
         assert_eq!(args["force"], false);
         assert_eq!(args["note"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_dsml_preserves_whitespace_and_newline_parameter_keys() {
+        let input = concat!(
+            "<｜DSML｜tool_calls>\n",
+            "<｜DSML｜invoke name=\"emit\">\n",
+            "<｜DSML｜parameter name=\" pad \" string=\"true\">spaced</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"a\nb\" string=\"true\">multiline</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜tool_calls>",
+        );
+        let config = get_v4_test_config();
+        let tools = vec![ToolDefinition {
+            name: "emit".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            })),
+            strict: None,
+        }];
+
+        // Schema-less path preserves exact quoted keys.
+        let (calls, _) = try_tool_call_parse_dsml(input, &config).unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = extract_name_and_args(calls[0].clone());
+        assert_eq!(
+            args,
+            serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+        );
+
+        // Schema-aware path preserves exact declared keys.
+        let (calls, _) = try_tool_call_parse_dsml_with_tools(input, &config, Some(&tools)).unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = extract_name_and_args(calls[0].clone());
+        assert_eq!(
+            args,
+            serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+        );
+
+        // Sloppy whitespace around a declared key falls back to trimmed when untrimmed is undeclared.
+        let sloppy_tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            })),
+            strict: None,
+        }];
+        let sloppy_input = concat!(
+            "<｜DSML｜tool_calls>",
+            "<｜DSML｜invoke name=\"search\">",
+            "<｜DSML｜parameter name=\" query \" string=\"true\">rust</｜DSML｜parameter>",
+            "</｜DSML｜invoke>",
+            "</｜DSML｜tool_calls>",
+        );
+        let (calls, _) =
+            try_tool_call_parse_dsml_with_tools(sloppy_input, &config, Some(&sloppy_tools))
+                .unwrap();
+        assert_eq!(calls.len(), 1);
+        let (_, args) = extract_name_and_args(calls[0].clone());
+        assert_eq!(args, serde_json::json!({"query": "rust"}));
     }
 }

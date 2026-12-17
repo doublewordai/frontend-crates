@@ -30,6 +30,7 @@ use crate::tool_calling::scan::{
 };
 use crate::tool_calling::scan::{GuidedInvokePrefix, GuidedInvokePrefixContext};
 use crate::tool_calling::traits::{Tool, ToolCallDelta};
+use crate::tool_calling::{resolve_parameter_key, tool_declares_parameter};
 use crate::unified::{GuidedRouted, ScannerUnified, UnifiedParser};
 
 const THINK_START: &str = "<think:opensource>";
@@ -321,7 +322,7 @@ fn read_invoke(invoke: &str) -> Option<(&str, Vec<(&str, &str)>)> {
     while let Some(key_at) = rest.find(KEY_START) {
         let after_key = &rest[key_at + KEY_START.len()..];
         let key_len = after_key.find(KEY_END)?;
-        let key = after_key[..key_len].trim();
+        let key = &after_key[..key_len];
         // The value opener follows its own key, layout whitespace aside; a key
         // with no value of its own leaves the invoke malformed rather than taking
         // the next argument's value.
@@ -363,7 +364,12 @@ impl InvokeEmitter for HunyuanEmitter {
             return Ok(None);
         }
         let mut arguments = serde_json::Map::new();
-        for (key, raw) in raw_arguments {
+        for (raw_key, raw) in raw_arguments {
+            let key =
+                resolve_parameter_key(raw_key, |k| tool_declares_parameter(&self.tools, name, k));
+            if key.is_empty() {
+                continue;
+            }
             let types = declared_types(&self.tools, name, key);
             arguments.insert(key.to_string(), typed_value(raw, &types));
         }
@@ -1041,5 +1047,47 @@ mod tests {
         let mut tail = parser.finish().unwrap();
         output.append(&mut tail);
         assert_eq!(assemble(&output.events), vec![text("abc plain")]);
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys() {
+        use crate::unified::UnifiedParserExt;
+        let emit_tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let input = "<tool_calls:opensource><tool_call:opensource>emit<tool_sep:opensource>\
+             <arg_key:opensource> pad </arg_key:opensource><arg_value:opensource>spaced</arg_value:opensource>\
+             <arg_key:opensource>a\nb</arg_key:opensource><arg_value:opensource>multiline</arg_value:opensource>\
+             </tool_call:opensource></tool_calls:opensource>";
+        let mut parser = hunyuan_unified(&emit_tools);
+        assert_eq!(
+            parser.parse_complete(input).unwrap(),
+            vec![call(
+                "emit",
+                json!({" pad ": "spaced", "a\nb": "multiline"})
+            )]
+        );
+
+        let sloppy = "<tool_calls:opensource><tool_call:opensource>search<tool_sep:opensource>\
+             <arg_key:opensource> query </arg_key:opensource><arg_value:opensource>rust</arg_value:opensource>\
+             </tool_call:opensource></tool_calls:opensource>";
+        assert_eq!(
+            run(
+                &[sloppy],
+                UnifiedParserStartingState::None,
+                UnifiedToolOutputMode::Native
+            ),
+            vec![call("search", json!({"query": "rust"}))]
+        );
     }
 }

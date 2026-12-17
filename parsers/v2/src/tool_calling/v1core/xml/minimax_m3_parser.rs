@@ -4,6 +4,8 @@
 use serde_json::{Map, Number, Value};
 use uuid::Uuid;
 
+use crate::tool_calling::resolve_parameter_key;
+
 use super::super::ToolDefinition;
 use super::super::config::MiniMaxM3ParserConfig;
 use super::parsed_value::{coerce_integer_literal, raw_number_literal};
@@ -261,18 +263,28 @@ fn parse_parameters(
         let Some(name_end_rel) = body[start..].find('>') else {
             break;
         };
-        let parameter_name = &body[start..start + name_end_rel];
-        if parameter_name.is_empty() || parameter_name.contains(char::is_whitespace) {
+        let raw_parameter_name = &body[start..start + name_end_rel];
+        if raw_parameter_name.is_empty() {
             cursor = start + name_end_rel + 1;
             continue;
         }
 
         let value_start = start + name_end_rel + 1;
-        let parameter_end = format!("{}</{}>", config.namespace_token, parameter_name);
+        let parameter_end = format!("{}</{}>", config.namespace_token, raw_parameter_name);
         let Some(value_end_rel) = body[value_start..].find(parameter_end.as_str()) else {
+            if raw_parameter_name.contains(char::is_whitespace) {
+                cursor = start + name_end_rel + 1;
+                continue;
+            }
             break;
         };
         let value_end = value_start + value_end_rel;
+        let parameter_name =
+            resolve_parameter_key(raw_parameter_name, |key| param_config.contains_key(key));
+        if parameter_name.is_empty() {
+            cursor = value_end + parameter_end.len();
+            continue;
+        }
         let raw_value = &body[value_start..value_end];
         let schema = param_config.get(parameter_name);
         let value = parse_parameter_value(raw_value, schema, config);

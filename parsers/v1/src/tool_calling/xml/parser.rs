@@ -11,8 +11,8 @@ use regex::Regex;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::super::ToolDefinition;
 use super::super::config::XmlParserConfig;
+use super::super::{ToolDefinition, resolve_xml_parameter_key};
 use super::OrderedArguments;
 use super::parsed_value::{ParsedValue, is_integer_literal, raw_number_literal};
 use super::response::{CalledFunction, ToolCallResponse, ToolCallType};
@@ -34,8 +34,9 @@ fn build_block_pattern(start: &str, end: &str, strict: bool) -> String {
 /// Strip surrounding quotes from a string if present
 fn strip_quotes(s: &str) -> &str {
     let trimmed = s.trim();
-    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
         &trimmed[1..trimmed.len() - 1]
     } else {
@@ -396,8 +397,9 @@ fn parse_tool_call_block(
         let mut parameter_indices: HashMap<&str, usize> = HashMap::new();
 
         for param_cap in parameter_regex.captures_iter(function_body) {
-            let param_name_raw = param_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let param_name = strip_quotes(param_name_raw);
+            let param_name_raw = param_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let param_name =
+                resolve_xml_parameter_key(param_name_raw, |key| param_config.contains_key(key));
             let param_value = param_cap.get(2).map(|m| m.as_str()).unwrap_or("");
 
             if !param_name.is_empty() {
@@ -1702,5 +1704,64 @@ LA
         let args1: serde_json::Value = serde_json::from_str(&calls[1].function.arguments).unwrap();
         assert_eq!(args0["city"], "NYC");
         assert_eq!(args1["city"], "LA");
+    }
+
+    #[test]
+    fn test_xml_preserves_whitespace_and_newline_parameter_keys() {
+        let tools = vec![ToolDefinition {
+            name: "emit".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            })),
+            strict: None,
+        }];
+        let sloppy_tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            })),
+            strict: None,
+        }];
+
+        // Qwen3-Coder unquoted `<parameter=...>` format (schema-aware + schema-less).
+        let qwen_cfg = XmlParserConfig::default();
+        let qwen_input = "<tool_call><function=emit><parameter= pad >spaced</parameter><parameter=a\nb>multiline</parameter></function></tool_call>";
+        for tool_opt in [Some(tools.as_slice()), None] {
+            let (calls, _) = try_tool_call_parse_xml(qwen_input, &qwen_cfg, tool_opt).unwrap();
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+            assert_eq!(
+                args,
+                serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+            );
+        }
+        let qwen_sloppy = "<tool_call><function=search><parameter= query >rust</parameter></function></tool_call>";
+        let (calls, _) =
+            try_tool_call_parse_xml(qwen_sloppy, &qwen_cfg, Some(&sloppy_tools)).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, serde_json::json!({"query": "rust"}));
+
+        // MiniMax-M2 quoted `<parameter name="...">` format (schema-aware + schema-less).
+        let m2_cfg = minimax_m2_config();
+        let m2_input = "<minimax:tool_call><invoke name=\"emit\"><parameter name=\" pad \">spaced</parameter><parameter name=\"a\nb\">multiline</parameter></invoke></minimax:tool_call>";
+        for tool_opt in [Some(tools.as_slice()), None] {
+            let (calls, _) = try_tool_call_parse_xml(m2_input, &m2_cfg, tool_opt).unwrap();
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+            assert_eq!(
+                args,
+                serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+            );
+        }
+        let m2_sloppy = "<minimax:tool_call><invoke name=\"search\"><parameter name=\" query \">rust</parameter></invoke></minimax:tool_call>";
+        let (calls, _) = try_tool_call_parse_xml(m2_sloppy, &m2_cfg, Some(&sloppy_tools)).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, serde_json::json!({"query": "rust"}));
     }
 }

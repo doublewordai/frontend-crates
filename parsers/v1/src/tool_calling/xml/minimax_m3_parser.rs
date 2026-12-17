@@ -5,8 +5,8 @@ use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
 use uuid::Uuid;
 
-use super::super::ToolDefinition;
 use super::super::config::MiniMaxM3ParserConfig;
+use super::super::{ToolDefinition, resolve_parameter_key};
 use super::parsed_value::{coerce_integer_literal, raw_number_literal};
 use super::response::{CalledFunction, ToolCallResponse, ToolCallType};
 
@@ -256,18 +256,30 @@ fn parse_parameters(
         let Some(name_end_rel) = body[start..].find('>') else {
             break;
         };
-        let parameter_name = &body[start..start + name_end_rel];
-        if parameter_name.is_empty() || parameter_name.contains(char::is_whitespace) {
+        let raw_parameter_name = &body[start..start + name_end_rel];
+        if raw_parameter_name.is_empty() {
             cursor = start + name_end_rel + 1;
             continue;
         }
 
         let value_start = start + name_end_rel + 1;
-        let parameter_end = format!("{}</{}>", config.namespace_token, parameter_name);
+        let parameter_end = format!("{}</{}>", config.namespace_token, raw_parameter_name);
         let Some(value_end_rel) = body[value_start..].find(parameter_end.as_str()) else {
+            if raw_parameter_name.contains(char::is_whitespace) {
+                cursor = start + name_end_rel + 1;
+                continue;
+            }
             break;
         };
         let value_end = value_start + value_end_rel;
+        let parameter_name = resolve_parameter_key(raw_parameter_name, |key| {
+            let (required, alternatives) = SchemaWalker::new(root_schema).parameter_schemas(key);
+            !required.is_empty() || !alternatives.is_empty() || param_config.get(key).is_some()
+        });
+        if parameter_name.is_empty() {
+            cursor = value_end + parameter_end.len();
+            continue;
+        }
         let raw_value = &body[value_start..value_end];
         let (required, alternatives) =
             SchemaWalker::new(root_schema).parameter_schemas(parameter_name);
@@ -2540,5 +2552,80 @@ NS|</tool_call>"#;
             ),
             serde_json::json!({"dup": {"a": 5}, "nums": [7], "ref_ids": [9]})
         );
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys() {
+        let tok = MiniMaxM3ParserConfig::default().namespace_token;
+        let tools = vec![ToolDefinition {
+            name: "emit".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            })),
+            strict: None,
+        }];
+        let input = format!(
+            "{tok}<tool_call>{tok}<invoke name=\"emit\">\
+             {tok}< pad >spaced{tok}</ pad >\
+             {tok}<a\nb>multiline{tok}</a\nb>\
+             {tok}</invoke>{tok}</tool_call>"
+        );
+        for tool_opt in [Some(tools.as_slice()), None] {
+            let (calls, _) =
+                try_tool_call_parse_minimax_m3(&input, &MiniMaxM3ParserConfig::default(), tool_opt)
+                    .unwrap();
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+            assert_eq!(
+                args,
+                serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+            );
+        }
+
+        // Sloppy `< query >...</ query >` falls back to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![ToolDefinition {
+            name: "search".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            })),
+            strict: None,
+        }];
+        let sloppy_input = format!(
+            "{tok}<tool_call>{tok}<invoke name=\"search\">\
+             {tok}< query >rust{tok}</ query >\
+             {tok}</invoke>{tok}</tool_call>"
+        );
+        let (calls, _) = try_tool_call_parse_minimax_m3(
+            &sloppy_input,
+            &MiniMaxM3ParserConfig::default(),
+            Some(&sloppy_tools),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, serde_json::json!({"query": "rust"}));
+
+        // Malformed attribute-bearing tag without matching close is still skipped.
+        let malformed_input = format!(
+            "{tok}<tool_call>{tok}<invoke name=\"emit\">\
+             {tok}<foo bar=\"baz\">ignored{tok}</foo>\
+             {tok}< pad >kept{tok}</ pad >\
+             {tok}</invoke>{tok}</tool_call>"
+        );
+        let (calls, _) = try_tool_call_parse_minimax_m3(
+            &malformed_input,
+            &MiniMaxM3ParserConfig::default(),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, serde_json::json!({" pad ": "kept"}));
     }
 }
