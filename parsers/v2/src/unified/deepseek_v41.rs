@@ -8,6 +8,7 @@ use crate::tool_calling::scan::{
     ReasoningSpec, WrappedBlockScanner, WrappedBlockSpec,
 };
 use crate::tool_calling::traits::{Tool, ToolCallDelta};
+use crate::tool_calling::{resolve_parameter_key, tool_declares_parameter};
 use crate::unified::{
     GuidedInvokePrefix, GuidedInvokePrefixContext, GuidedRouted, ScannerUnified, UnifiedParser,
 };
@@ -19,7 +20,7 @@ pub(crate) const INVOKE_END: &str = "</｜DSML｜ invoke>";
 const PARAMETER_START: &str = "<｜DSML｜ parameter name=\"";
 const PARAMETER_END: &str = "</｜DSML｜ parameter>";
 
-pub(crate) fn deepseek_v41_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
+pub(crate) fn deepseek_v41_unified(tools: &[Tool]) -> Box<dyn UnifiedParser> {
     let spec = WrappedBlockSpec {
         family: "deepseek_v41",
         block_starts: vec![BLOCK_START.into()],
@@ -44,7 +45,13 @@ pub(crate) fn deepseek_v41_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
         preserve_special_tokens: true,
         block_separator: Some("\n\n"),
     };
-    let scanner = WrappedBlockScanner::new(spec, DeepSeekV41).with_reasoning(ReasoningSpec {
+    let scanner = WrappedBlockScanner::new(
+        spec,
+        DeepSeekV41 {
+            tools: tools.to_vec(),
+        },
+    )
+    .with_reasoning(ReasoningSpec {
         start: "<think>",
         end: "</think>",
         preserve_special_tokens: true,
@@ -69,8 +76,7 @@ fn find_header_close(text: &str, start: usize, in_quote: &mut bool) -> Option<us
 fn parameter_header(text: &str) -> Option<(&str, bool, &str)> {
     let after_prefix = text.strip_prefix(PARAMETER_START)?;
     let (raw_name, rest) = after_prefix.split_once('"')?;
-    let name = raw_name.trim();
-    if name.is_empty() {
+    if raw_name.is_empty() {
         return None;
     }
     let mut in_quote = false;
@@ -80,7 +86,7 @@ fn parameter_header(text: &str) -> Option<(&str, bool, &str)> {
     let is_string = attrs.contains(r#"string="true""#)
         || attrs.contains("string='true'")
         || attrs.contains("string=true");
-    Some((name, is_string, value))
+    Some((raw_name, is_string, value))
 }
 
 fn parse_invoke_header(invoke: &str) -> Option<(&str, &str)> {
@@ -337,7 +343,9 @@ fn invocation_boundary() -> Box<dyn InvokeBoundary> {
     Box::new(DeepSeekV41InvocationBoundary::default())
 }
 
-struct DeepSeekV41;
+struct DeepSeekV41 {
+    tools: Vec<Tool>,
+}
 
 impl InvokeEmitter for DeepSeekV41 {
     fn parse_invoke(
@@ -357,11 +365,14 @@ impl InvokeEmitter for DeepSeekV41 {
         let mut cursor = 0;
         while let Some(rel_start) = body[cursor..].find(PARAMETER_START) {
             let start = cursor + rel_start;
-            let Some((param_name, is_string, value_slice)) = parameter_header(&body[start..])
+            let Some((raw_param_name, is_string, value_slice)) = parameter_header(&body[start..])
             else {
                 cursor = start + PARAMETER_START.len();
                 continue;
             };
+            let param_name = resolve_parameter_key(raw_param_name, |key| {
+                tool_declares_parameter(&self.tools, name, key)
+            });
             let value_start = body.len() - value_slice.len();
             let (raw, next_cursor) = match value_slice.find(PARAMETER_END) {
                 Some(rel_end) => (
@@ -382,7 +393,9 @@ impl InvokeEmitter for DeepSeekV41 {
                 parse_non_string_value(raw)
             };
             // Last-write-wins on duplicate parameter names (matches JSON and DeepSeek V4 DSML).
-            arguments.insert(param_name.to_string(), value);
+            if !param_name.is_empty() {
+                arguments.insert(param_name.to_string(), value);
+            }
             cursor = next_cursor;
         }
         if arguments.is_empty()
@@ -936,5 +949,73 @@ mod tests {
         parser.finish().unwrap();
         assert!(parser.reset().is_empty());
         assert_eq!(parser.push(input).unwrap(), first);
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys() {
+        let input = concat!(
+            "<｜DSML｜ calls>",
+            "<｜DSML｜ invoke name=\"emit\">",
+            "<｜DSML｜ parameter name=\" pad \" string=\"true\">spaced</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"a\nb\" string=\"true\">multiline</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke>",
+            "</｜DSML｜ calls>",
+        );
+        assert_every_split(
+            input,
+            UnifiedParserStartingState::None,
+            vec![UnifiedEvent::ToolCall {
+                name: "emit".into(),
+                arguments: serde_json::json!({" pad ": "spaced", "a\nb": "multiline"}),
+            }],
+        );
+
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let mut parser = deepseek_v41_unified(&tools);
+        assert_eq!(
+            parser.parse_complete(input).unwrap(),
+            vec![UnifiedEvent::ToolCall {
+                name: "emit".into(),
+                arguments: serde_json::json!({" pad ": "spaced", "a\nb": "multiline"}),
+            }]
+        );
+
+        // Sloppy whitespace around a declared key resolves to trimmed when untrimmed is undeclared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let sloppy_input = concat!(
+            "<｜DSML｜ calls>",
+            "<｜DSML｜ invoke name=\"search\">",
+            "<｜DSML｜ parameter name=\" query \" string=\"true\">rust</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke>",
+            "</｜DSML｜ calls>",
+        );
+        let mut parser = deepseek_v41_unified(&sloppy_tools);
+        assert_eq!(
+            parser.parse_complete(sloppy_input).unwrap(),
+            vec![UnifiedEvent::ToolCall {
+                name: "search".into(),
+                arguments: serde_json::json!({"query": "rust"}),
+            }]
+        );
     }
 }

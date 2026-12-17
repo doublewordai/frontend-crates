@@ -29,6 +29,7 @@ use crate::tool_calling::scan::{
     InvokeEmitter, ReasoningSpec, WrappedBlockScanner, WrappedBlockSpec,
 };
 use crate::tool_calling::traits::{Tool, ToolCallDelta};
+use crate::tool_calling::{resolve_parameter_key, tool_declares_parameter};
 use crate::unified::qwen3::qwen_guided_prefix;
 use crate::unified::{
     GuidedPrefix, GuidedPrefixContext, GuidedPrefixScanner, GuidedRouted, ScannerUnified,
@@ -286,11 +287,14 @@ fn decode_invoke(invoke: &str, tools: &[Tool]) -> Option<(String, Map<String, Va
         let close = rest.find(FUNCTION_CLOSE);
         match (parameter, close) {
             (Some(parameter), close) if close.is_none_or(|close| parameter < close) => {
-                let (key, value) = rest[parameter + PARAMETER_OPEN.len()..].split_once('>')?;
+                let (raw_key, value) = rest[parameter + PARAMETER_OPEN.len()..].split_once('>')?;
                 let value_len = value.find(PARAMETER_CLOSE)?;
-                let key = key.trim().to_string();
-                let declared = schema_type(tools, &name, &key);
-                arguments.insert(key, typed_value(&value[..value_len], &declared));
+                let key =
+                    resolve_parameter_key(raw_key, |k| tool_declares_parameter(tools, &name, k));
+                if !key.is_empty() {
+                    let declared = schema_type(tools, &name, key);
+                    arguments.insert(key.to_string(), typed_value(&value[..value_len], &declared));
+                }
                 rest = &value[value_len + PARAMETER_CLOSE.len()..];
             }
             (_, Some(_)) => return Some((name, arguments)),
@@ -901,5 +905,38 @@ mod tests {
         let mut tail = parser.finish().unwrap();
         output.append(&mut tail);
         assert_eq!(assemble(&output.events), vec![text("abc plain")]);
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys() {
+        use crate::unified::UnifiedParserExt;
+        let emit_tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let input = "<tool_call><function=emit><parameter= pad >spaced</parameter><parameter=a\nb>multiline</parameter></function></tool_call>";
+        let mut parser = mimo_unified(&emit_tools);
+        assert_eq!(
+            parser.parse_complete(input).unwrap(),
+            vec![call(
+                "emit",
+                json!({" pad ": "spaced", "a\nb": "multiline"})
+            )]
+        );
+
+        let sloppy = "<tool_call><function=edit_file><parameter= body >ok</parameter></function></tool_call>";
+        assert_eq!(
+            native(&[sloppy]),
+            vec![call("edit_file", json!({"body": "ok"}))]
+        );
     }
 }

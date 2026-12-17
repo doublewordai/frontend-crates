@@ -11,6 +11,8 @@ use regex::Regex;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::tool_calling::resolve_xml_parameter_key;
+
 use super::super::ToolDefinition;
 use super::super::config::XmlParserConfig;
 use super::parsed_value::{
@@ -351,8 +353,9 @@ pub fn parse_tool_call_block(
         let mut parameters: HashMap<String, ParsedValue> = HashMap::new();
 
         for param_cap in parameter_regex.captures_iter(function_body) {
-            let param_name_raw = param_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let param_name = strip_quotes(param_name_raw);
+            let param_name_raw = param_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let param_name =
+                resolve_xml_parameter_key(param_name_raw, |key| param_config.contains_key(key));
             let param_value = param_cap.get(2).map(|m| m.as_str()).unwrap_or("");
 
             if !param_name.is_empty() {

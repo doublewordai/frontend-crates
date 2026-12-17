@@ -32,6 +32,7 @@ use crate::tool_calling::v1core::{
 };
 
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
+use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
 
 /// The namespace token emitted before every M3 tag.
 const NS: &str = "]<]minimax[>[";
@@ -87,8 +88,10 @@ impl InvokeEmitter for M3Emitter {
         let Some(call) = calls.into_iter().next() else {
             return Ok(None);
         };
-        let arguments =
-            reorder_arguments(&call.function.arguments, &source_parameter_order(invoke));
+        let arguments = reorder_arguments(
+            &call.function.arguments,
+            &source_parameter_order(invoke, &call.function.name, &self.tools),
+        );
         Ok(Some(ToolCallDelta {
             tool_index,
             name: Some(call.function.name),
@@ -146,7 +149,11 @@ impl ToolParser for MiniMaxM3ToolStreamParser {
 /// values may nest further namespaced tags (arrays/objects — batch cases
 /// 7.d/7.e), so the scan tracks tag depth and records only the depth-0 openers
 /// inside the invoke body; nested tag names never shadow a top-level key.
-fn source_parameter_order(function: &str) -> Vec<String> {
+fn source_parameter_order(
+    function: &str,
+    function_name: &str,
+    tools: &[ToolDefinition],
+) -> Vec<String> {
     let mut names = Vec::new();
     let mut depth: i32 = 0;
     let mut cursor = 0;
@@ -172,7 +179,9 @@ fn source_parameter_order(function: &str) -> Vec<String> {
         let Some(name_end) = after_lt.find('>') else {
             break;
         };
-        let name = after_lt[..name_end].trim();
+        let name = resolve_parameter_key(&after_lt[..name_end], |key| {
+            v1_tool_declares_parameter(Some(tools), function_name, key)
+        });
         if !name.is_empty() {
             if depth == 0 {
                 names.push(name.to_string());
@@ -403,5 +412,58 @@ mod tests {
             merged.calls[0].arguments.find("\"items\"").unwrap()
                 < merged.calls[0].arguments.find("\"config\"").unwrap()
         );
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys_streaming() {
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let chunks = [
+            "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"emit\">",
+            "]<]minimax[>[< pad >spaced]<]minimax[>[</ pad >",
+            "]<]minimax[>[<a\nb>multiline]<]minimax[>[</a\nb>",
+            "]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+        ];
+        for tool_slice in [tools.as_slice(), &[]] {
+            let out = parse_chunks(tool_slice, &chunks).coalesce_calls();
+            assert_eq!(out.calls.len(), 1);
+            assert_eq!(
+                out.calls[0].arguments,
+                r#"{" pad ":"spaced","a\nb":"multiline"}"#
+            );
+        }
+
+        // Sloppy `< query >` still resolves to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &sloppy_tools,
+            &[
+                "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"search\">\
+                 ]<]minimax[>[< query >rust]<]minimax[>[</ query >\
+                 ]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+            ],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].arguments, r#"{"query":"rust"}"#);
     }
 }

@@ -4,6 +4,7 @@
 mod parser;
 
 pub use super::response;
+pub(crate) use parser::try_tool_call_parse_dsml_with_tools;
 pub use parser::{
     detect_tool_call_start_dsml, find_complete_tool_call_end_position_dsml,
     find_tool_call_end_position_dsml, try_tool_call_parse_dsml,

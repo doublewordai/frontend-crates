@@ -5,7 +5,7 @@ use super::ToolDefinition;
 use super::config::{ParserConfig, ToolCallConfig};
 use super::dsml::{
     detect_tool_call_start_dsml, find_complete_tool_call_end_position_dsml,
-    try_tool_call_parse_dsml,
+    try_tool_call_parse_dsml_with_tools,
 };
 use super::gemma4::{
     detect_tool_call_start_gemma4, find_tool_call_end_position_gemma4, try_tool_call_parse_gemma4,
@@ -117,7 +117,8 @@ pub async fn try_tool_call_parse(
             Ok((results, normal_content))
         }
         ParserConfig::Dsml(dsml_config) => {
-            let (results, normal_content) = try_tool_call_parse_dsml(message, dsml_config)?;
+            let (results, normal_content) =
+                try_tool_call_parse_dsml_with_tools(message, dsml_config, tools)?;
             Ok((results, normal_content))
         }
         ParserConfig::Glm47(glm47_config) => {

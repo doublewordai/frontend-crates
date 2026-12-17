@@ -25,6 +25,7 @@ use crate::tool_calling::scan::{
 use crate::tool_calling::v1core::{ToolDefinition, XmlParserConfig, parse_tool_call_block};
 
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
+use crate::tool_calling::{resolve_xml_parameter_key, v1_tool_declares_parameter};
 use std::collections::HashSet;
 
 const BLOCK_START: &str = "<tool_call>";
@@ -165,11 +166,11 @@ impl InvokeEmitter for Qwen3Emitter {
                 break;
             };
             let parameter_end = parameter_header + relative_end;
-            let parameter = invoke[parameter_header..parameter_end]
-                .trim()
-                .trim_matches('"')
-                .trim();
-            if partial.seen_parameters.contains(parameter) {
+            let parameter =
+                resolve_xml_parameter_key(&invoke[parameter_header..parameter_end], |key| {
+                    v1_tool_declares_parameter(Some(&self.tools), &partial.name, key)
+                });
+            if parameter.is_empty() || partial.seen_parameters.contains(parameter) {
                 partial.blocked = true;
                 break;
             }
@@ -245,8 +246,10 @@ impl InvokeEmitter for Qwen3Emitter {
         let Some(call) = calls.into_iter().next() else {
             return Ok(None);
         };
-        let arguments =
-            reorder_arguments(&call.function.arguments, &source_parameter_order(invoke));
+        let arguments = reorder_arguments(
+            &call.function.arguments,
+            &source_parameter_order(invoke, &call.function.name, &self.tools),
+        );
         let partial = self.partial.take();
         let streamed = partial
             .as_ref()
@@ -440,7 +443,11 @@ impl ToolParser for Qwen3CoderToolStreamParser {
 }
 
 /// Parameter names in the order they appear in a function block.
-fn source_parameter_order(function: &str) -> Vec<String> {
+fn source_parameter_order(
+    function: &str,
+    function_name: &str,
+    tools: &[ToolDefinition],
+) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = function[cursor..].find(PARAMETER_START) {
@@ -448,10 +455,9 @@ fn source_parameter_order(function: &str) -> Vec<String> {
         let Some(header_end) = function[start..].find('>') else {
             break;
         };
-        let name = function[start..start + header_end]
-            .trim()
-            .trim_matches('"')
-            .trim();
+        let name = resolve_xml_parameter_key(&function[start..start + header_end], |key| {
+            v1_tool_declares_parameter(Some(tools), function_name, key)
+        });
         if !name.is_empty() {
             names.push(name.to_string());
         }
@@ -879,5 +885,53 @@ mod tests {
             parse_chunks(&weather_tools(), &[&input[..split], &input[split..]]).coalesce_calls(),
             baseline
         );
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys_streaming() {
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let chunks = [
+            "<tool_call><function=emit><parameter= pad ",
+            ">spaced</parameter><parameter=a\n",
+            "b>multiline</parameter></function></tool_call>",
+        ];
+        for tool_slice in [tools.as_slice(), &[]] {
+            let out = parse_chunks(tool_slice, &chunks).coalesce_calls();
+            assert_eq!(out.calls.len(), 1);
+            assert_eq!(
+                out.calls[0].arguments,
+                r#"{" pad ":"spaced","a\nb":"multiline"}"#
+            );
+        }
+
+        // Sloppy `<parameter= query >` still resolves to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &sloppy_tools,
+            &["<tool_call><function=search><parameter= query >rust</parameter></function></tool_call>"],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].arguments, r#"{"query":"rust"}"#);
     }
 }

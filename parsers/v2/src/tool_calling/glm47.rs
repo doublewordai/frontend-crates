@@ -22,6 +22,7 @@ use crate::tool_calling::scan::reorder_arguments;
 use crate::tool_calling::v1core::{Glm47ParserConfig, ToolDefinition, try_tool_call_parse_glm47};
 
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
+use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
 
 const BLOCK_START: &str = "<tool_call>";
 const BLOCK_END: &str = "</tool_call>";
@@ -248,7 +249,10 @@ impl Glm47ToolStreamParser {
         let Some(call) = calls.into_iter().next() else {
             return Ok(None);
         };
-        let arguments = reorder_arguments(&call.function.arguments, &source_arg_key_order(block));
+        let arguments = reorder_arguments(
+            &call.function.arguments,
+            &source_arg_key_order(block, &call.function.name, &self.tools),
+        );
         Ok(Some(ToolCallDelta {
             tool_index: self.next_index,
             name: Some(call.function.name),
@@ -348,7 +352,7 @@ fn trailing_holdback_len(text: &str) -> usize {
 }
 
 /// Argument key names in the order they appear in a tool-call block.
-fn source_arg_key_order(block: &str) -> Vec<String> {
+fn source_arg_key_order(block: &str, function_name: &str, tools: &[ToolDefinition]) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = block[cursor..].find(ARG_KEY_START) {
@@ -356,7 +360,9 @@ fn source_arg_key_order(block: &str) -> Vec<String> {
         let Some(end_rel) = block[start..].find(ARG_KEY_END) else {
             break;
         };
-        let name = block[start..start + end_rel].trim();
+        let name = resolve_parameter_key(&block[start..start + end_rel], |key| {
+            v1_tool_declares_parameter(Some(tools), function_name, key)
+        });
         if !name.is_empty() {
             names.push(name.to_string());
         }
@@ -891,5 +897,54 @@ mod tests {
         assert_eq!(merged.calls.len(), 1);
         assert_eq!(merged.calls[0].name.as_deref(), Some("get_weather"));
         assert_eq!(merged.calls[0].arguments, r#"{"location":"NYC"}"#);
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys_streaming() {
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let chunks = [
+            "<tool_call>emit<arg_key> pad ",
+            "</arg_key><arg_value>spaced</arg_value>",
+            "<arg_key>a\n",
+            "b</arg_key><arg_value>multiline</arg_value></tool_call>",
+        ];
+        for tool_slice in [tools.as_slice(), &[]] {
+            let out = parse_chunks(tool_slice, &chunks).coalesce_calls();
+            assert_eq!(out.calls.len(), 1);
+            assert_eq!(
+                out.calls[0].arguments,
+                r#"{" pad ":"spaced","a\nb":"multiline"}"#
+            );
+        }
+
+        // Sloppy `<arg_key> query </arg_key>` still resolves to `"query"` when `"query"` is declared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &sloppy_tools,
+            &["<tool_call>search<arg_key> query </arg_key><arg_value>rust</arg_value></tool_call>"],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].arguments, r#"{"query":"rust"}"#);
     }
 }

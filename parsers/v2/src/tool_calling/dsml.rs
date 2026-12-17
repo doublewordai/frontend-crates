@@ -14,6 +14,7 @@ use crate::tool_calling::scan::{
     InvokeBoundaryFactory, InvokeEmitter, InvokeLatch, WrappedBlockScanner, WrappedBlockSpec,
 };
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
+use crate::tool_calling::{resolve_parameter_key, tool_declares_parameter};
 use crate::unified::{
     UnifiedParser, UnifiedParserExt, UnifiedParserInit, UnifiedParserStartingState,
 };
@@ -25,7 +26,7 @@ pub(crate) const INVOKE_END: &str = "</｜DSML｜invoke>";
 pub(crate) const PARAMETER_PREFIX: &str = "<｜DSML｜parameter name=";
 pub(crate) const PARAMETER_END: &str = "</｜DSML｜parameter>";
 
-pub(crate) fn deepseek_v4_scanner(_tools: &[Tool]) -> WrappedBlockScanner<DsmlEmitter> {
+pub(crate) fn deepseek_v4_scanner(tools: &[Tool]) -> WrappedBlockScanner<DsmlEmitter> {
     WrappedBlockScanner::new(
         WrappedBlockSpec {
             family: "deepseek_v4",
@@ -50,11 +51,15 @@ pub(crate) fn deepseek_v4_scanner(_tools: &[Tool]) -> WrappedBlockScanner<DsmlEm
             preserve_special_tokens: true,
             block_separator: None,
         },
-        DsmlEmitter,
+        DsmlEmitter {
+            tools: tools.to_vec(),
+        },
     )
 }
 
-pub(crate) struct DsmlEmitter;
+pub(crate) struct DsmlEmitter {
+    tools: Vec<Tool>,
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -378,7 +383,7 @@ impl InvokeEmitter for DsmlEmitter {
         let Some(body) = invoke[header_len..].strip_suffix(INVOKE_END) else {
             return Ok(None);
         };
-        let arguments = serde_json::to_string(&parse_parameters(body)?)?;
+        let arguments = serde_json::to_string(&parse_parameters(body, &name, &self.tools)?)?;
         Ok(Some(ToolCallDelta {
             tool_index,
             name: Some(name),
@@ -497,7 +502,11 @@ fn parse_non_string_value(raw: &str) -> Value {
     }
 }
 
-fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
+fn parse_parameters(
+    body: &str,
+    function_name: &str,
+    tools: &[Tool],
+) -> anyhow::Result<Map<String, Value>> {
     let mut params = Map::new();
     let mut cursor = 0;
     while let Some(rel_start) = body[cursor..].find(PARAMETER_PREFIX) {
@@ -509,7 +518,9 @@ fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
         let Some(name_end) = after_name_quote.find('"') else {
             break;
         };
-        let name = after_name_quote[..name_end].trim();
+        let name = resolve_parameter_key(&after_name_quote[..name_end], |key| {
+            tool_declares_parameter(tools, function_name, key)
+        });
         let attrs_start = start + 1 + name_end + 1;
         let Some(header_end_rel) = find_header_close(&body[attrs_start..]) else {
             break;
@@ -528,7 +539,9 @@ fn parse_parameters(body: &str) -> anyhow::Result<Map<String, Value>> {
         } else {
             parse_non_string_value(raw_value)
         };
-        params.insert(name.to_string(), value);
+        if !name.is_empty() {
+            params.insert(name.to_string(), value);
+        }
         cursor = value_start + value_end_rel + PARAMETER_END.len();
     }
     if params.is_empty()
@@ -783,5 +796,71 @@ mod tests {
                 "unquoted": "ok"
             })
         );
+    }
+
+    #[test]
+    fn preserves_whitespace_and_newline_parameter_keys_streaming() {
+        let input = concat!(
+            "<｜DSML｜tool_calls>",
+            "<｜DSML｜invoke name=\"emit\">",
+            "<｜DSML｜parameter name=\" pad \" string=\"true\">spaced</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"a\nb\" string=\"true\">multiline</｜DSML｜parameter>",
+            "</｜DSML｜invoke>",
+            "</｜DSML｜tool_calls>",
+        );
+        let tools = vec![Tool {
+            name: "emit".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    " pad ": {"type": "string"},
+                    "a\nb": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+
+        for tool_slice in [tools.as_slice(), &[]] {
+            let mut parser = DeepSeekV4ToolStreamParser::new_with_tools(tool_slice);
+            let mut result = ToolParseResult::default();
+            for ch in input.chars() {
+                result.append(parser.push(&ch.to_string()).expect("push"));
+            }
+            result.append(parser.finish().expect("finish"));
+            let calls = result.coalesce_calls().calls;
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(
+                args,
+                serde_json::json!({" pad ": "spaced", "a\nb": "multiline"})
+            );
+        }
+
+        // Sloppy whitespace around a declared key resolves to trimmed when untrimmed is undeclared.
+        let sloppy_tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }),
+            strict: None,
+        }];
+        let sloppy_input = concat!(
+            "<｜DSML｜tool_calls>",
+            "<｜DSML｜invoke name=\"search\">",
+            "<｜DSML｜parameter name=\" query \" string=\"true\">rust</｜DSML｜parameter>",
+            "</｜DSML｜invoke>",
+            "</｜DSML｜tool_calls>",
+        );
+        let mut parser = DeepSeekV4ToolStreamParser::new_with_tools(&sloppy_tools);
+        let mut result = parser.push(sloppy_input).expect("push");
+        result.append(parser.finish().expect("finish"));
+        let calls = result.coalesce_calls().calls;
+        assert_eq!(calls.len(), 1);
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args, serde_json::json!({"query": "rust"}));
     }
 }
