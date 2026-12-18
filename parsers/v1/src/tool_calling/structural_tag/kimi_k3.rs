@@ -553,30 +553,118 @@ fn build_required_sequence(
     Format::Sequence(SequenceFormat { elements })
 }
 
+fn merge_root_defs(
+    parameters: &Map<String, Value>,
+    inherited: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut defs = inherited.clone();
+    for key in ["$defs", "definitions"] {
+        if let Some(table) = parameters.get(key).and_then(Value::as_object) {
+            let entry = defs
+                .entry(key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(existing) = entry.as_object_mut() {
+                for (k, v) in table {
+                    existing.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    defs
+}
+
+fn merge_object_ref_with_siblings(
+    target: &Map<String, Value>,
+    siblings: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut merged = target.clone();
+    for (k, v) in siblings {
+        if k == "$ref" {
+            continue;
+        }
+        match (k.as_str(), merged.get_mut(k), v) {
+            ("required", Some(Value::Array(base_req)), Value::Array(sib_req)) => {
+                for item in sib_req {
+                    if !base_req.contains(item) {
+                        base_req.push(item.clone());
+                    }
+                }
+            }
+            ("properties", Some(Value::Object(base_props)), Value::Object(sib_props)) => {
+                for (pk, pv) in sib_props {
+                    base_props.insert(pk.clone(), pv.clone());
+                }
+            }
+            _ => {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    merged
+}
+
 fn arguments_block(parameters: Option<&Value>) -> Format {
     let Some(parameters) = parameters.and_then(Value::as_object) else {
         return star(Format::Tag(permissive_argument_tag()));
     };
-    let Some(properties) = parameters.get("properties").and_then(Value::as_object) else {
-        return star(Format::Tag(permissive_argument_tag()));
-    };
-    if properties.is_empty() {
-        return star(Format::Tag(permissive_argument_tag()));
+    let empty_defs = Map::new();
+    let mut visited_refs = HashSet::new();
+    arguments_block_with_defs(parameters, &empty_defs, &mut visited_refs)
+}
+
+fn arguments_block_with_defs(
+    parameters: &Map<String, Value>,
+    inherited_defs: &Map<String, Value>,
+    visited_refs: &mut HashSet<String>,
+) -> Format {
+    let root_defs = merge_root_defs(parameters, inherited_defs);
+
+    if let Some(ref_str) = parameters.get("$ref").and_then(Value::as_str) {
+        if !visited_refs.insert(ref_str.to_string()) {
+            return star(Format::Tag(permissive_argument_tag()));
+        }
+        let format = resolve_local_ref(ref_str, &root_defs)
+            .and_then(Value::as_object)
+            .map(|target| {
+                let merged = merge_object_ref_with_siblings(target, parameters);
+                arguments_block_with_defs(&merged, &root_defs, visited_refs)
+            })
+            .unwrap_or_else(|| star(Format::Tag(permissive_argument_tag())));
+        visited_refs.remove(ref_str);
+        return format;
     }
 
-    let root_defs: Map<String, Value> = ["$defs", "definitions"]
-        .into_iter()
-        .filter_map(|key| {
-            parameters
-                .get(key)
-                .and_then(Value::as_object)
-                .map(|value| (key.to_string(), Value::Object(value.clone())))
-        })
-        .collect();
+    // Top-level union (`anyOf` / `oneOf`) of object schemas without top-level
+    // `properties` (for example, schemas lowered from `dependentRequired`,
+    // `if`/`then`/`else`, or `properties` + `anyOf`/`oneOf`).
+    if parameters.get("properties").is_none() {
+        for union_key in ["anyOf", "oneOf"] {
+            if let Some(options) = parameters.get(union_key).and_then(Value::as_array) {
+                let non_false: Vec<&Value> = options
+                    .iter()
+                    .filter(|opt| *opt != &Value::Bool(false))
+                    .collect();
+                if !non_false.is_empty()
+                    && non_false.len() <= MAX_UNION_BRANCHES
+                    && non_false.iter().all(|opt| opt.is_object())
+                {
+                    let branch_formats: Vec<Format> = non_false
+                        .into_iter()
+                        .map(|opt| {
+                            arguments_block_with_defs(
+                                opt.as_object().expect("checked object"),
+                                &root_defs,
+                                visited_refs,
+                            )
+                        })
+                        .collect();
+                    return one_of(branch_formats);
+                }
+            }
+        }
+    }
 
-    let mut prop_keys: Vec<&String> = properties.keys().collect();
-    prop_keys.sort();
-
+    let properties = parameters.get("properties").and_then(Value::as_object);
     let required_set: BTreeSet<String> = parameters
         .get("required")
         .and_then(Value::as_array)
@@ -589,28 +677,54 @@ fn arguments_block(parameters: Option<&Value>) -> Format {
         })
         .unwrap_or_default();
 
+    let closed_object = parameters.get("additionalProperties") == Some(&Value::Bool(false));
+    let has_properties = properties.is_some_and(|p| !p.is_empty());
+
+    if !has_properties && required_set.is_empty() {
+        if closed_object {
+            return Format::ConstString(ConstStringFormat {
+                value: String::new(),
+            });
+        }
+        return star(Format::Tag(permissive_argument_tag()));
+    }
+
     let mut required_formats = Vec::new();
     let mut optional_formats = Vec::new();
     let mut all_formats = Vec::new();
 
-    for key in prop_keys {
-        let schema = &properties[key];
-        let fmt = argument_format_for_property(key, schema, &root_defs);
-        all_formats.push(fmt.clone());
-        if required_set.contains(key) {
-            required_formats.push(fmt);
-        } else {
-            optional_formats.push(fmt);
+    if let Some(properties) = properties {
+        let mut prop_keys: Vec<&String> = properties.keys().collect();
+        prop_keys.sort();
+
+        for key in prop_keys {
+            let schema = &properties[key];
+            let fmt = argument_format_for_property(key, schema, &root_defs);
+            all_formats.push(fmt.clone());
+            if required_set.contains(key) {
+                required_formats.push(fmt);
+            } else {
+                optional_formats.push(fmt);
+            }
         }
     }
 
     // Required keys missing from `properties` still need to be emitted.
     for key in &required_set {
-        if !properties.contains_key(key) {
+        if properties.is_none_or(|p| !p.contains_key(key)) {
             let fmt = Format::Tag(permissive_argument_tag_for_key(key));
             all_formats.push(fmt.clone());
             required_formats.push(fmt);
         }
+    }
+
+    // When `properties` is absent/empty on an open object with `required` keys,
+    // allow additional arbitrary keys alongside the required ones instead of
+    // rejecting valid extra fields.
+    if !has_properties && !closed_object && !required_formats.is_empty() {
+        let wild = Format::Tag(permissive_argument_tag());
+        optional_formats.push(wild.clone());
+        all_formats.push(wild);
     }
 
     if required_formats.is_empty() {
@@ -1110,5 +1224,96 @@ mod tests {
         let rendered = value.to_string();
         assert!(!rendered.contains("\"<|open|>argument \""));
         assert!(rendered.contains("key=\\\"node\\\" type=\\\""));
+    }
+
+    #[test]
+    fn top_level_anyof_and_oneof_enforce_branch_arguments_and_defs() {
+        let tools = vec![ToolDefinition {
+            name: "send".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "Recipient": {"type": "string", "enum": ["alice", "bob"]}
+                },
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "mode": {"const": "direct"},
+                            "to": {"$ref": "#/$defs/Recipient"}
+                        },
+                        "required": ["mode", "to"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                ]
+            })),
+            strict: None,
+        }];
+        let choice = ToolChoice::Named("send".to_string());
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let args = &value["format"]["elements"][2]["content"]["tags"][0]["content"]["elements"][2];
+        assert_eq!(args["type"], "or");
+        let branches = args["elements"].as_array().unwrap();
+        assert_eq!(branches.len(), 2);
+        let branch0 = branches[0].to_string();
+        assert!(branch0.contains("key=\\\"mode\\\""));
+        assert!(branch0.contains("key=\\\"to\\\""));
+        assert!(branch0.contains("\"value\":\"alice\""));
+        assert_eq!(branches[1]["type"], "const_string");
+        assert_eq!(branches[1]["value"], "");
+    }
+
+    #[test]
+    fn top_level_ref_with_siblings_and_required_without_properties_are_enforced() {
+        let tools = vec![
+            ToolDefinition {
+                name: "with_ref".to_string(),
+                parameters: Some(json!({
+                    "$defs": {
+                        "Base": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "string"},
+                                "b": {"type": "integer"}
+                            }
+                        }
+                    },
+                    "$ref": "#/$defs/Base",
+                    "required": ["a"]
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "req_no_props".to_string(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "required": ["token"]
+                })),
+                strict: None,
+            },
+        ];
+        let choice = ToolChoice::Auto;
+        let value =
+            serde_json::to_value(build_kimi_k3(&context(&choice, &tools)).unwrap().unwrap())
+                .unwrap();
+        let calls = value["format"]["elements"][2]["content"]["content"]["tags"]
+            .as_array()
+            .unwrap();
+
+        let ref_args = &calls[0]["content"]["elements"][2];
+        assert_eq!(ref_args["type"], "sequence");
+        let ref_rendered = ref_args.to_string();
+        assert!(ref_rendered.contains("key=\\\"a\\\" type=\\\"string\\\""));
+        assert!(ref_rendered.contains("key=\\\"b\\\" type=\\\"number\\\""));
+
+        let req_args = &calls[1]["content"]["elements"][2];
+        assert_eq!(req_args["type"], "sequence");
+        assert!(req_args.to_string().contains("key=\\\"token\\\" type=\\\""));
     }
 }
