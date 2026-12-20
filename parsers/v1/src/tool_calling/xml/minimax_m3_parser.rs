@@ -1320,7 +1320,10 @@ impl<'a> SchemaWalker<'a> {
 }
 
 fn push_unique_cow<'a>(out: &mut Vec<Cow<'a, Value>>, item: Cow<'a, Value>) {
-    if !out.iter().any(|existing| existing.as_ref() == item.as_ref()) {
+    if !out
+        .iter()
+        .any(|existing| existing.as_ref() == item.as_ref())
+    {
         out.push(item);
     }
 }

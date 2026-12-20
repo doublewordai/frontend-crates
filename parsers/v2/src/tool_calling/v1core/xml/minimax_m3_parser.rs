@@ -1341,7 +1341,10 @@ impl<'a> SchemaWalker<'a> {
 }
 
 fn push_unique_cow<'a>(out: &mut Vec<Cow<'a, Value>>, item: Cow<'a, Value>) {
-    if !out.iter().any(|existing| existing.as_ref() == item.as_ref()) {
+    if !out
+        .iter()
+        .any(|existing| existing.as_ref() == item.as_ref())
+    {
         out.push(item);
     }
 }
@@ -1565,7 +1568,10 @@ mod tests {
     #[test]
     fn schemaless_null_stays_a_string() {
         // With no schema the intended type is unknown, so the literal is preserved.
-        assert_eq!(convert_scalar_value("null", None, &Value::Null), json!("null"));
+        assert_eq!(
+            convert_scalar_value("null", None, &Value::Null),
+            json!("null")
+        );
     }
 
     fn parse_with_parameters(parameters: Value, raw: &str) -> Value {
