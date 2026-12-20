@@ -28,11 +28,12 @@ use crate::tool_calling::scan::{
     reorder_arguments,
 };
 use crate::tool_calling::v1core::{
-    MiniMaxM3ParserConfig, ToolDefinition, try_tool_call_parse_minimax_m3,
+    MiniMaxM3ParserConfig, ToolDefinition, minimax_m3_tool_declares_parameter,
+    try_tool_call_parse_minimax_m3,
 };
 
+use crate::tool_calling::resolve_parameter_key;
 use crate::tool_calling::traits::{Tool, ToolCallDelta, ToolParseResult, ToolParser};
-use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
 
 /// The namespace token emitted before every M3 tag.
 const NS: &str = "]<]minimax[>[";
@@ -143,6 +144,18 @@ impl ToolParser for MiniMaxM3ToolStreamParser {
     }
 }
 
+fn is_invoke_open_tag(after_lt: &str) -> bool {
+    after_lt
+        .strip_prefix("invoke")
+        .is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace))
+}
+
+fn is_invoke_close_tag(closer: &str) -> bool {
+    closer
+        .strip_prefix("invoke")
+        .is_some_and(|tail| tail.trim_start().starts_with('>'))
+}
+
 /// TOP-LEVEL parameter tag names in the order they appear in an invoke run.
 ///
 /// M3 names parameters by their tag (`]<]minimax[>[<location>value...`), and
@@ -155,7 +168,7 @@ fn source_parameter_order(
     tools: &[ToolDefinition],
 ) -> Vec<String> {
     let mut names = Vec::new();
-    let mut depth: i32 = 0;
+    let mut depth: usize = 0;
     let mut cursor = 0;
     while let Some(rel) = function[cursor..].find(NS) {
         let tag_start = cursor + rel + NS.len();
@@ -165,14 +178,14 @@ fn source_parameter_order(
             continue;
         };
         if let Some(closer) = after_lt.strip_prefix('/') {
-            // `</invoke>` closes the run; any other closer pops one level.
-            if !closer.starts_with("invoke") {
-                depth -= 1;
+            // `</invoke>` closes the run; any other closer pops one level (clamped at 0).
+            if !is_invoke_close_tag(closer) {
+                depth = depth.saturating_sub(1);
             }
             cursor = tag_start + 1;
             continue;
         }
-        if after_lt.starts_with("invoke") {
+        if is_invoke_open_tag(after_lt) {
             cursor = tag_start + 1;
             continue;
         }
@@ -180,7 +193,7 @@ fn source_parameter_order(
             break;
         };
         let name = resolve_parameter_key(&after_lt[..name_end], |key| {
-            v1_tool_declares_parameter(Some(tools), function_name, key)
+            minimax_m3_tool_declares_parameter(Some(tools), function_name, key)
         });
         if !name.is_empty() {
             if depth == 0 {
@@ -465,5 +478,158 @@ mod tests {
         .coalesce_calls();
         assert_eq!(out.calls.len(), 1);
         assert_eq!(out.calls[0].arguments, r#"{"query":"rust"}"#);
+    }
+
+    #[test]
+    fn source_parameter_order_handles_invoke_prefix_keys_and_unbalanced_tags() {
+        let tools = vec![ToolDefinition {
+            name: "dispatch".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "invoke_id": {"type": "string"},
+                    "status": {"type": "string"},
+                    "data": {"type": "object"}
+                }
+            })),
+        }];
+        let invoke = concat!(
+            "]<]minimax[>[<invoke name=\"dispatch\">",
+            "]<]minimax[>[</stray>",
+            "]<]minimax[>[<invoke_id>req-1]<]minimax[>[</invoke_id>",
+            "]<]minimax[>[</extra>",
+            "]<]minimax[>[<data>]<]minimax[>[<data>nested]<]minimax[>[</data>]<]minimax[>[<status>inner]<]minimax[>[</status>]<]minimax[>[</data>",
+            "]<]minimax[>[<status>ok]<]minimax[>[</status>",
+            "]<]minimax[>[</invoke>"
+        );
+        assert_eq!(
+            source_parameter_order(invoke, "dispatch", &tools),
+            vec!["invoke_id", "data", "status"]
+        );
+
+        // End-to-end streaming preserves `invoke_id` order and nested same-name fields.
+        let stream_tools = vec![Tool {
+            name: "dispatch".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "invoke_id": {"type": "string"},
+                    "data": {
+                        "type": "object",
+                        "properties": {
+                            "data": {"type": "string"},
+                            "status": {"type": "integer"}
+                        },
+                        "required": ["data", "status"]
+                    },
+                    "status": {"type": "string"}
+                },
+                "required": ["invoke_id", "data", "status"],
+                "additionalProperties": false
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &stream_tools,
+            &[
+                "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"dispatch\">",
+                "]<]minimax[>[<invoke_id>req-1]<]minimax[>[</invoke_id>",
+                "]<]minimax[>[<data>]<]minimax[>[<data>inner]<]minimax[>[</data>]<]minimax[>[<status>200]<]minimax[>[</status>]<]minimax[>[</data>",
+                "]<]minimax[>[<status>ok]<]minimax[>[</status>",
+                "]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+            ],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(
+            out.calls[0].arguments,
+            r#"{"invoke_id":"req-1","data":{"data":"inner","status":200},"status":"ok"}"#
+        );
+    }
+
+    #[test]
+    fn streaming_schema_walker_handles_refs_unions_tuples_enum_const_and_whitespace_close() {
+        let tools = vec![Tool {
+            name: "complex".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "$defs": {
+                    "Limit": {"type": "integer"},
+                    "Filter": {
+                        "type": "object",
+                        "properties": {
+                            "limit": {"$ref": "#/$defs/Limit"}
+                        }
+                    }
+                },
+                "definitions": {
+                    "Port": {"type": "integer"}
+                },
+                "type": "object",
+                "allOf": [
+                    {
+                        "properties": {
+                            "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]},
+                            "port": {"$ref": "#/definitions/Port"},
+                            "item": {"type": "array", "items": {"type": "integer"}},
+                            "pair": {
+                                "type": "array",
+                                "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                                "maxItems": 2
+                            },
+                            "legacy_pair": {
+                                "type": "array",
+                                "items": [{"type": "string"}, {"type": "integer"}],
+                                "additionalItems": {"type": "boolean"}
+                            },
+                            "const_obj": {"const": {"code": 1, "version": 2}},
+                            "enum_obj": {"enum": [{"code": 1}, {"code": 2}]},
+                            " pad ": {"type": "string"}
+                        }
+                    },
+                    {
+                        "oneOf": [
+                            {"properties": {"retries": {"type": "integer"}}},
+                            {"properties": {"token": {"type": "string"}}}
+                        ]
+                    }
+                ]
+            }),
+            strict: None,
+        }];
+        let out = parse_chunks(
+            &tools,
+            &[
+                "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"complex\">",
+                "]<]minimax[>[<filter>]<]minimax[>[<limit>10]<]minimax[>[</limit>]<]minimax[>[</filter>",
+                "]<]minimax[>[<port>443]<]minimax[>[</port>",
+                "]<]minimax[>[<item>]<]minimax[>[<item>1]<]minimax[>[</item>]<]minimax[>[<item>2]<]minimax[>[</item>]<]minimax[>[<item>3]<]minimax[>[</item>]<]minimax[>[</item>",
+                "]<]minimax[>[<pair>]<]minimax[>[<item>ok]<]minimax[>[</item>]<]minimax[>[<item>42]<]minimax[>[</item>]<]minimax[>[</pair>",
+                "]<]minimax[>[<legacy_pair>]<]minimax[>[<item>london]<]minimax[>[</item>]<]minimax[>[<item>2026]<]minimax[>[</item>]<]minimax[>[<item>true]<]minimax[>[</item>]<]minimax[>[</legacy_pair>",
+                "]<]minimax[>[<const_obj>]<]minimax[>[<code>1]<]minimax[>[</code>]<]minimax[>[<version>2]<]minimax[>[</version>]<]minimax[>[</const_obj>",
+                "]<]minimax[>[<enum_obj>]<]minimax[>[<code>2]<]minimax[>[</code>]<]minimax[>[</enum_obj>",
+                "]<]minimax[>[< pad >val]<]minimax[>[</pad>",
+                "]<]minimax[>[<retries>3]<]minimax[>[</retries>",
+                "]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+            ],
+        )
+        .coalesce_calls();
+        assert_eq!(out.calls.len(), 1);
+        let args: serde_json::Value = serde_json::from_str(&out.calls[0].arguments).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "filter": {"limit": 10},
+                "port": 443,
+                "item": [1, 2, 3],
+                "pair": ["ok", 42],
+                "legacy_pair": ["london", 2026, true],
+                "const_obj": {"code": 1, "version": 2},
+                "enum_obj": {"code": 2},
+                " pad ": "val",
+                "retries": 3
+            })
+        );
     }
 }
