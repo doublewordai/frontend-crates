@@ -36,7 +36,7 @@ from fixture_snapshot import fixture_snapshot_root  # noqa: E402
 from capture_stimulus import capture_input  # noqa: E402
 import model as model_mod  # noqa: E402
 import generate_conformance_table as table  # noqa: E402
-from dynamo_version import dynamo_v2_label  # noqa: E402
+from dynamo_version import crate_version, dynamo_v2_label  # noqa: E402
 
 
 def _resolve_cache_root() -> Path:
@@ -309,9 +309,10 @@ def test_unified_default_dynamo_keeps_capture_identity_internal_and_release_hist
     release = next(candidate for candidate in tab["candidates"] if candidate["key"] == "dynamo@0.6.0")
 
     requested = dynamo_v2_label(REPO)
-    assert requested == "0.6.1"
+    expected = crate_version(REPO / "parsers/v2/Cargo.toml")
+    assert requested == expected
     assert dynamo["version"] == requested
-    assert dynamo["label"] == "Dynamo v2 Rust 0.6.1 (stream, Combined & Unified)"
+    assert dynamo["label"] == f"Dynamo v2 Rust {requested} (stream, Combined & Unified)"
     assert "+source." not in dynamo["label"]
     assert all("+source." not in candidate["key"] for candidate in tab["candidates"])
     assert dynamo["default_bucket"] == "A"
