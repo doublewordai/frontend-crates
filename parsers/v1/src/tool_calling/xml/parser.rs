@@ -12,9 +12,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::config::XmlParserConfig;
+use super::super::schema::{
+    SchemaTypes, looks_like_json_schema, param_types_for_root, schema_declares_property,
+};
 use super::super::{ToolDefinition, resolve_xml_parameter_key};
 use super::OrderedArguments;
-use super::parsed_value::{ParsedValue, is_integer_literal, raw_number_literal};
+use super::parsed_value::{
+    ParsedValue, coerce_integer_literal, is_integer_literal, raw_number_literal,
+};
 use super::response::{CalledFunction, ToolCallResponse, ToolCallType};
 
 /// Build a `<start>name>(body)<end>` regex pattern. When `strict` is false,
@@ -389,8 +394,11 @@ fn parse_tool_call_block(
             }
         }
 
-        // Get parameter config for this function
+        // Get parameter config and root schema for this function
         let param_config = get_arguments_config(function_name, tools);
+        let root_schema = tools
+            .and_then(|tools| tools.iter().find(|t| t.name == function_name))
+            .and_then(|t| t.parameters.as_ref());
 
         // Parse parameters from the function body.
         let mut parameters: Vec<(String, ParsedValue)> = Vec::new();
@@ -398,12 +406,15 @@ fn parse_tool_call_block(
 
         for param_cap in parameter_regex.captures_iter(function_body) {
             let param_name_raw = param_cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            let param_name =
-                resolve_xml_parameter_key(param_name_raw, |key| param_config.contains_key(key));
+            let param_name = resolve_xml_parameter_key(param_name_raw, |key| {
+                param_config.contains_key(key)
+                    || root_schema.is_some_and(|root| schema_declares_property(root, key))
+            });
             let param_value = param_cap.get(2).map(|m| m.as_str()).unwrap_or("");
 
             if !param_name.is_empty() {
-                let parsed_value = convert_param_value(param_value, param_name, &param_config);
+                let parsed_value =
+                    convert_param_value(param_value, param_name, &param_config, root_schema);
                 match parameter_indices.get(param_name).copied() {
                     Some(index) => parameters[index].1 = parsed_value,
                     None => {
@@ -453,8 +464,10 @@ fn get_arguments_config(
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
                     }
-                } else if let Some(params_obj) = params.as_object() {
-                    // If no "properties" field, treat the whole thing as the config
+                } else if let Some(params_obj) = params.as_object()
+                    && !looks_like_json_schema(params_obj)
+                {
+                    // Legacy flat `{ param_name: { type: ... } }` config without `"properties"`.
                     return params_obj
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -560,6 +573,7 @@ fn convert_param_value(
     param_value: &str,
     param_name: &str,
     param_config: &HashMap<String, Value>,
+    root_schema: Option<&Value>,
 ) -> ParsedValue {
     // HTML unescape and trim
     let param_value = html_unescape(param_value.trim());
@@ -569,8 +583,11 @@ fn convert_param_value(
         return Value::Null.into();
     }
 
-    // Check if parameter is in config
-    if !param_config.contains_key(param_name) {
+    let param_schema = param_config.get(param_name);
+    let resolved_types = root_schema.and_then(|root| param_types_for_root(root, param_name));
+
+    // Check if parameter is declared directly or via root schema composition
+    if param_schema.is_none() && resolved_types.is_none() {
         tracing::debug!(
             param_name_len = param_name.len(),
             "Parsed parameter is not defined in the tool parameters, directly returning the string value."
@@ -579,24 +596,39 @@ fn convert_param_value(
     }
 
     // Get the type from schema.
-    // If a parameter uses "anyOf"/"oneOf" instead of a direct "type", there is no
-    // top-level "type" key. Treat it as "object" so the value goes through JSON
-    // parsing rather than being returned as a double-encoded string.
-    let param_schema = param_config.get(param_name);
-    let param_type = param_schema
+    // Prefer the resolved root schema types (which intersect `properties`,
+    // `patternProperties`, `$ref`, `allOf`, `anyOf`/`oneOf`, `additionalProperties`,
+    // etc.). Fall back to a direct scalar `"type"` string for legacy/custom aliases
+    // (`"int32"`, `"dict"`, `"other_type"`, etc.) that `SchemaTypes::named` does not
+    // map.
+    let direct_type = param_schema
         .and_then(|v| v.get("type"))
         .and_then(|t| t.as_str())
-        .map(|t| t.to_lowercase())
-        .unwrap_or_else(|| {
-            if param_schema
-                .map(|v| v.get("anyOf").is_some() || v.get("oneOf").is_some())
-                .unwrap_or(false)
-            {
-                "object".to_string()
-            } else {
-                "string".to_string()
+        .map(|t| t.to_lowercase());
+
+    let param_type = if let Some(types) = resolved_types {
+        if let Some(single) = types.single() {
+            single.to_string()
+        } else {
+            if let Some(val) = admitted_json_value_for_union(&param_value, types) {
+                return val;
             }
-        });
+            if types.admits(SchemaTypes::OBJECT | SchemaTypes::ARRAY)
+                && let Ok(val) = try_literal_eval(&param_value)
+                && ((val.is_object() && types.admits(SchemaTypes::OBJECT))
+                    || (val.is_array() && types.admits(SchemaTypes::ARRAY)))
+            {
+                return val.into();
+            }
+            return Value::String(param_value).into();
+        }
+    } else if let Some(t) = direct_type {
+        t
+    } else if param_schema.is_some_and(|v| v.get("anyOf").is_some() || v.get("oneOf").is_some()) {
+        "object".to_string()
+    } else {
+        "string".to_string()
+    };
 
     // The follow `match` block follows this rough pattern for each block:
     // 1. Match `param_type` against predefined string representations of each type,
@@ -744,6 +776,29 @@ fn convert_param_value(
             Value::String(param_value).into()
         }
     }
+}
+
+/// Parse a JSON value that matches a non-string type admitted by `types`.
+fn admitted_json_value_for_union(text: &str, types: SchemaTypes) -> Option<ParsedValue> {
+    if is_integer_literal(text) {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits == "0" || !digits.starts_with('0') {
+            return types
+                .admits(SchemaTypes::INTEGER)
+                .then(|| coerce_integer_literal(text))
+                .flatten();
+        }
+    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let value_type = match &value {
+        Value::Null => SchemaTypes::NULL,
+        Value::Bool(_) => SchemaTypes::BOOLEAN,
+        Value::Number(_) => SchemaTypes::NUMBER,
+        Value::Array(_) => SchemaTypes::ARRAY,
+        Value::Object(_) => SchemaTypes::OBJECT,
+        Value::String(_) => return None,
+    };
+    types.admits(value_type).then(|| value.into())
 }
 
 /// Try to parse a value similar to Python's ast.literal_eval.
@@ -1763,5 +1818,100 @@ LA
         let (calls, _) = try_tool_call_parse_xml(m2_sloppy, &m2_cfg, Some(&sloppy_tools)).unwrap();
         let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(args, serde_json::json!({"query": "rust"}));
+    }
+
+    #[test]
+    fn test_xml_root_ref_allof_oneof_and_additional_properties() {
+        use serde_json::json;
+        let qwen_cfg = XmlParserConfig::default();
+
+        // Draft 2020-12 `$ref` with sibling `required` (`ref_with_sibling_required`).
+        let ref_tools = vec![ToolDefinition {
+            name: "submit_ref_sibling".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "base_record": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "label": {"type": "string"}
+                        },
+                        "required": ["id"],
+                        "additionalProperties": false
+                    }
+                },
+                "$ref": "#/$defs/base_record",
+                "required": ["label"]
+            })),
+            strict: None,
+        }];
+        let input = "<tool_call><function=submit_ref_sibling><parameter=id>42</parameter><parameter=label>ready</parameter></function></tool_call>";
+        let (calls, _) = try_tool_call_parse_xml(input, &qwen_cfg, Some(&ref_tools)).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"id": 42, "label": "ready"}));
+
+        // Root `allOf` + `unevaluatedProperties` + cyclic `$ref` termination + legacy flat config.
+        let composed_tools = vec![
+            ToolDefinition {
+                name: "composed".to_string(),
+                parameters: Some(json!({
+                    "allOf": [
+                        {"properties": {"flag": {"type": "boolean"}}},
+                        {"required": ["flag"]}
+                    ],
+                    "unevaluatedProperties": {"type": "integer"}
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "cyclic".to_string(),
+                parameters: Some(json!({"$ref": "#"})),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "flat_with_keyword_name".to_string(),
+                parameters: Some(json!({
+                    "type": {"type": "string"},
+                    "count": {"type": "integer"}
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "union_int_null".to_string(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "n": {"type": ["integer", "null"]}
+                    }
+                })),
+                strict: None,
+            },
+        ];
+        let input2 = "<tool_call><function=composed><parameter=flag>true</parameter><parameter=dyn_n>12</parameter></function></tool_call>";
+        let (calls2, _) =
+            try_tool_call_parse_xml(input2, &qwen_cfg, Some(&composed_tools)).unwrap();
+        let args2: Value = serde_json::from_str(&calls2[0].function.arguments).unwrap();
+        assert_eq!(args2, json!({"flag": true, "dyn_n": 12}));
+
+        let input3 =
+            "<tool_call><function=cyclic><parameter=x>42</parameter></function></tool_call>";
+        let (calls3, _) =
+            try_tool_call_parse_xml(input3, &qwen_cfg, Some(&composed_tools)).unwrap();
+        let args3: Value = serde_json::from_str(&calls3[0].function.arguments).unwrap();
+        assert_eq!(args3, json!({"x": "42"}));
+
+        // Legacy flat config with a parameter literally named `"type"` must keep working.
+        let input4 = "<tool_call><function=flat_with_keyword_name><parameter=type>alert</parameter><parameter=count>7</parameter></function></tool_call>";
+        let (calls4, _) =
+            try_tool_call_parse_xml(input4, &qwen_cfg, Some(&composed_tools)).unwrap();
+        let args4: Value = serde_json::from_str(&calls4[0].function.arguments).unwrap();
+        assert_eq!(args4, json!({"type": "alert", "count": 7}));
+
+        // Non-string union `["integer", "null"]` must NOT coerce disallowed JSON like `[1]`.
+        let input5 = "<tool_call><function=union_int_null><parameter=n>[1]</parameter></function></tool_call>";
+        let (calls5, _) =
+            try_tool_call_parse_xml(input5, &qwen_cfg, Some(&composed_tools)).unwrap();
+        let args5: Value = serde_json::from_str(&calls5[0].function.arguments).unwrap();
+        assert_eq!(args5, json!({"n": "[1]"}));
     }
 }

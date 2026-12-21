@@ -12,6 +12,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::super::config::Glm47ParserConfig;
+use super::super::schema::{
+    SchemaTypes, param_types_for_root, schema_declares_property, schema_has_declared_properties,
+};
 use super::super::{ToolDefinition, resolve_parameter_key, tool_declares_parameter};
 use super::OrderedArguments;
 use super::parsed_value::{ParsedValue, coerce_integer_literal, is_integer_literal};
@@ -650,70 +653,6 @@ fn coerce_value(raw: &str, schema_type: Option<&str>) -> ParsedValue {
     Value::String(raw.to_string()).into()
 }
 
-/// The JSON Schema types a parameter admits, as a bit set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SchemaTypes(u8);
-
-impl SchemaTypes {
-    const NULL: u8 = 1;
-    const BOOLEAN: u8 = 1 << 1;
-    const INTEGER: u8 = 1 << 2;
-    const NUMBER: u8 = 1 << 3;
-    const STRING: u8 = 1 << 4;
-    const ARRAY: u8 = 1 << 5;
-    const OBJECT: u8 = 1 << 6;
-
-    /// The types a `type` name admits (with the aliases `coerce_value` accepts). A number
-    /// admits integers.
-    fn named(name: &str) -> Option<u8> {
-        Some(match name {
-            "null" => Self::NULL,
-            "boolean" | "bool" => Self::BOOLEAN,
-            "integer" | "int" => Self::INTEGER,
-            "number" | "float" | "double" => Self::NUMBER | Self::INTEGER,
-            "string" => Self::STRING,
-            "array" => Self::ARRAY,
-            "object" => Self::OBJECT,
-            _ => return None,
-        })
-    }
-
-    /// The types of an `enum` or `const` value. An integral number is also an integer.
-    fn of_value(value: &Value) -> u8 {
-        match value {
-            Value::Null => Self::NULL,
-            Value::Bool(_) => Self::BOOLEAN,
-            Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() != 0.0) => Self::NUMBER,
-            Value::Number(_) => Self::NUMBER | Self::INTEGER,
-            Value::String(_) => Self::STRING,
-            Value::Array(_) => Self::ARRAY,
-            Value::Object(_) => Self::OBJECT,
-        }
-    }
-
-    fn admits(self, types: u8) -> bool {
-        self.0 & types != 0
-    }
-
-    /// The `coerce_value` type name when the set holds a single type.
-    fn single(self) -> Option<&'static str> {
-        Some(match self.0 {
-            Self::NULL => "null",
-            Self::BOOLEAN => "boolean",
-            Self::INTEGER => "integer",
-            Self::NUMBER => "number",
-            t if t == Self::NUMBER | Self::INTEGER => "number",
-            Self::STRING => "string",
-            Self::ARRAY => "array",
-            Self::OBJECT => "object",
-            _ => return None,
-        })
-    }
-}
-
-const MAX_SCHEMA_REF_DEPTH: usize = 16;
-const MAX_SCHEMA_NODES: usize = 1024;
-
 /// The types a declared parameter admits. `None` when the tool or the parameter is not
 /// declared, or its schema gives no usable type information.
 fn param_types(
@@ -723,92 +662,7 @@ fn param_types(
 ) -> Option<SchemaTypes> {
     let tool = tools?.iter().find(|t| t.name == function_name)?;
     let root = tool.parameters.as_ref()?;
-    let param = root.get("properties")?.get(param_name)?;
-    let mut budget = MAX_SCHEMA_NODES;
-    schema_types(param, root, 0, &mut budget)
-}
-
-fn constrain(types: &mut Option<u8>, by: Option<u8>) {
-    if let Some(by) = by {
-        *types = Some(types.map_or(by, |types| types & by));
-    }
-}
-
-/// The types `schema` admits: what its `type`, `enum`, `const`, local `$ref`, `anyOf` and
-/// `oneOf` (the union of the branches) and `allOf` (each branch) allow, intersected. A
-/// keyword without usable type information (an unknown type name, an untyped branch, a
-/// remote or unresolvable reference) does not constrain. `None` when nothing constrains,
-/// when the constraints contradict each other, or when the schema is too deep or too
-/// large to walk.
-fn schema_types(
-    schema: &Value,
-    root: &Value,
-    ref_depth: usize,
-    budget: &mut usize,
-) -> Option<SchemaTypes> {
-    *budget = budget.checked_sub(1)?;
-    let schema = schema.as_object()?;
-    let mut types = None;
-
-    constrain(
-        &mut types,
-        match schema.get("type") {
-            Some(Value::String(name)) => SchemaTypes::named(name),
-            Some(Value::Array(names)) => names.iter().try_fold(0, |acc, name| {
-                name.as_str().and_then(SchemaTypes::named).map(|t| acc | t)
-            }),
-            _ => None,
-        },
-    );
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        constrain(
-            &mut types,
-            Some(
-                values
-                    .iter()
-                    .fold(0, |acc, v| acc | SchemaTypes::of_value(v)),
-            ),
-        );
-    }
-    if let Some(value) = schema.get("const") {
-        constrain(&mut types, Some(SchemaTypes::of_value(value)));
-    }
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
-        && ref_depth < MAX_SCHEMA_REF_DEPTH
-        && let Some(target) = resolve_local_ref(reference, root)
-    {
-        constrain(
-            &mut types,
-            schema_types(target, root, ref_depth + 1, budget).map(|t| t.0),
-        );
-    }
-    for keyword in ["anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(keyword).and_then(Value::as_array)
-            && !branches.is_empty()
-        {
-            let union = branches.iter().try_fold(0, |acc, branch| {
-                schema_types(branch, root, ref_depth, budget).map(|t| acc | t.0)
-            });
-            constrain(&mut types, union);
-        }
-    }
-    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            constrain(
-                &mut types,
-                schema_types(branch, root, ref_depth, budget).map(|t| t.0),
-            );
-        }
-    }
-    types.filter(|t| *t != 0).map(SchemaTypes)
-}
-
-/// A `#` or `#/json/pointer` reference into the tool's parameter schema.
-fn resolve_local_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
-    match reference.strip_prefix('#')? {
-        "" => Some(root),
-        pointer => root.pointer(pointer),
-    }
+    param_types_for_root(root, param_name)
 }
 
 /// An integer in RFC 8259 grammar: no sign but `-`, no leading zeros.
@@ -1095,18 +949,15 @@ impl<'a> Glm47Scanner<'a> {
     }
 
     fn key_strength(&self, tool: &str, key: &str, given: &[&str]) -> Option<Strength> {
-        let declared = self
-            .tool(tool)
-            .and_then(|t| t.parameters.as_ref())
-            .and_then(|p| p.get("properties"))
-            .and_then(Value::as_object)
-            .filter(|properties| !properties.is_empty());
+        let params = self.tool(tool).and_then(|t| t.parameters.as_ref());
+        let has_declared = params.is_some_and(schema_has_declared_properties);
+        let is_declared = has_declared && params.is_some_and(|p| schema_declares_property(p, key));
         let repeated = given.contains(&key);
-        match declared {
-            Some(properties) if properties.contains_key(key) && !repeated => Some(Strength::Strong),
-            Some(properties) if properties.contains_key(key) => Some(Strength::Weak),
-            None if !repeated && is_plausible_tool_name(key) => Some(Strength::Strong),
-            None if !key.is_empty() => Some(Strength::Weak),
+        match (has_declared, is_declared) {
+            (true, true) if !repeated => Some(Strength::Strong),
+            (true, true) => Some(Strength::Weak),
+            (false, _) if !repeated && is_plausible_tool_name(key) => Some(Strength::Strong),
+            (false, _) if !key.is_empty() => Some(Strength::Weak),
             _ if is_plausible_tool_name(key.trim()) => Some(Strength::Weak),
             _ => None,
         }
@@ -3084,5 +2935,528 @@ mod tests {
             calls,
             [("search".to_string(), serde_json::json!({"query": "rust"}))]
         );
+    }
+
+    #[test]
+    fn test_root_ref_with_sibling_required_types_scalars_and_recognizes_keys() {
+        use serde_json::json;
+        let tools = vec![ToolDefinition {
+            name: "submit_ref_sibling".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "base_record": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "label": {"type": "string"}
+                        },
+                        "required": ["id"],
+                        "additionalProperties": false
+                    }
+                },
+                "$ref": "#/$defs/base_record",
+                "required": ["label"]
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>submit_ref_sibling",
+            "<arg_key>id</arg_key><arg_value>42</arg_value>",
+            "<arg_key>label</arg_key><arg_value>ready</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(input, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "submit_ref_sibling".to_string(),
+                json!({"id": 42, "label": "ready"})
+            )]
+        );
+
+        // Sloppy whitespace around declared key inside `$ref` still resolves.
+        let sloppy = concat!(
+            "<tool_call>submit_ref_sibling",
+            "<arg_key> id </arg_key><arg_value>42</arg_value>",
+            "<arg_key>label</arg_key><arg_value>ready</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(sloppy, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "submit_ref_sibling".to_string(),
+                json!({"id": 42, "label": "ready"})
+            )]
+        );
+
+        // Scanner recognizes declared keys through `$ref`: balanced embedded markup with an
+        // undeclared key does not cut `label` short, and streaming holds `Undecided` on an
+        // undeclared key continuation instead of committing early.
+        let embedded = concat!(
+            "<tool_call>submit_ref_sibling",
+            "<arg_key>label</arg_key><arg_value>fixture <tool_call>submit_ref_sibling<arg_key>bogus</arg_key><arg_value>b</arg_value></tool_call></arg_value>",
+            "<arg_key>id</arg_key><arg_value>42</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(embedded, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "submit_ref_sibling".to_string(),
+                json!({
+                    "label": "fixture <tool_call>submit_ref_sibling<arg_key>bogus</arg_key><arg_value>b</arg_value></tool_call>",
+                    "id": 42
+                })
+            )]
+        );
+        let partial_undeclared = "<tool_call>submit_ref_sibling<arg_key>label</arg_key><arg_value>a</arg_value><arg_key>bogus</arg_key><arg_value>b";
+        assert_eq!(
+            find_complete_tool_call_end_position_glm47(
+                partial_undeclared,
+                &get_test_config(),
+                Some(&tools)
+            ),
+            Glm47StreamBoundary::Undecided
+        );
+    }
+
+    #[test]
+    fn test_root_allof_combines_ref_properties_and_required() {
+        use serde_json::json;
+        let tools = vec![ToolDefinition {
+            name: "create_item".to_string(),
+            parameters: Some(json!({
+                "$defs": {
+                    "base": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "tag": {"type": ["integer", "string"]}
+                        }
+                    }
+                },
+                "allOf": [
+                    {"$ref": "#/$defs/base"},
+                    {
+                        "properties": {
+                            "active": {"type": "boolean"},
+                            "tag": {"type": "integer"}
+                        }
+                    },
+                    {"required": ["id", "active", "tag"]}
+                ]
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>create_item",
+            "<arg_key>id</arg_key><arg_value>7</arg_value>",
+            "<arg_key>active</arg_key><arg_value>true</arg_value>",
+            "<arg_key>tag</arg_key><arg_value>007</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(input, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "create_item".to_string(),
+                // `tag` narrowed by `allOf` to single type `integer`, so `007` -> `7`.
+                json!({"id": 7, "active": true, "tag": 7})
+            )]
+        );
+    }
+
+    #[test]
+    fn test_root_anyof_oneof_discriminated_unions() {
+        use serde_json::json;
+        // One branch declares `count: integer`, the other omits it.
+        let tools_disjoint = vec![ToolDefinition {
+            name: "dispatch".to_string(),
+            parameters: Some(json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"const": "a"},
+                            "count": {"type": "integer"}
+                        },
+                        "required": ["kind", "count"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"const": "b"},
+                            "name": {"type": "string"}
+                        },
+                        "required": ["kind", "name"],
+                        "additionalProperties": true
+                    }
+                ]
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>dispatch",
+            "<arg_key>kind</arg_key><arg_value>a</arg_value>",
+            "<arg_key>count</arg_key><arg_value>42</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(input, &tools_disjoint);
+        assert_eq!(
+            calls,
+            [("dispatch".to_string(), json!({"kind": "a", "count": 42}))]
+        );
+
+        // One branch declares `count: integer`, the other declares `count: string`.
+        let tools_overlap = vec![ToolDefinition {
+            name: "dispatch".to_string(),
+            parameters: Some(json!({
+                "anyOf": [
+                    {"properties": {"count": {"type": "integer"}}},
+                    {"properties": {"count": {"type": "string"}}}
+                ]
+            })),
+            strict: None,
+        }];
+        let int_input =
+            "<tool_call>dispatch<arg_key>count</arg_key><arg_value>42</arg_value></tool_call>";
+        let str_input =
+            "<tool_call>dispatch<arg_key>count</arg_key><arg_value>many</arg_value></tool_call>";
+        let leading_zero =
+            "<tool_call>dispatch<arg_key>count</arg_key><arg_value>007</arg_value></tool_call>";
+        assert_eq!(
+            parse_with(int_input, &tools_overlap).0,
+            [("dispatch".to_string(), json!({"count": 42}))]
+        );
+        assert_eq!(
+            parse_with(str_input, &tools_overlap).0,
+            [("dispatch".to_string(), json!({"count": "many"}))]
+        );
+        assert_eq!(
+            parse_with(leading_zero, &tools_overlap).0,
+            [("dispatch".to_string(), json!({"count": "007"}))]
+        );
+
+        // Boolean `false` branch in `anyOf` does not wipe out sibling properties or valid branches.
+        let tools_with_false = vec![ToolDefinition {
+            name: "f".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "id": {"anyOf": [{"type": "integer"}, false]},
+                    "flag": {"type": "boolean"}
+                },
+                "anyOf": [{"required": ["id"]}, false]
+            })),
+            strict: None,
+        }];
+        let false_input = "<tool_call>f<arg_key>id</arg_key><arg_value>9</arg_value><arg_key>flag</arg_key><arg_value>true</arg_value></tool_call>";
+        assert_eq!(
+            parse_with(false_input, &tools_with_false).0,
+            [("f".to_string(), json!({"id": 9, "flag": true}))]
+        );
+    }
+
+    #[test]
+    fn test_root_additional_and_pattern_properties() {
+        use serde_json::json;
+        let tools = vec![ToolDefinition {
+            name: "scores".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "untyped_explicit": {}
+                },
+                "patternProperties": {
+                    "^flag_": {"type": "boolean"}
+                },
+                "additionalProperties": {"type": "integer"}
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>scores",
+            "<arg_key>label</arg_key><arg_value>42</arg_value>",
+            "<arg_key>untyped_explicit</arg_key><arg_value>42</arg_value>",
+            "<arg_key>flag_ok</arg_key><arg_value>true</arg_value>",
+            "<arg_key>alice</arg_key><arg_value>99</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(input, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "scores".to_string(),
+                json!({
+                    "label": "42",
+                    "untyped_explicit": "42",
+                    "flag_ok": true,
+                    "alice": 99
+                })
+            )]
+        );
+
+        // `additionalProperties: false` and `true` do not coerce unknown keys.
+        for ap in [json!(false), json!(true)] {
+            let tools = vec![ToolDefinition {
+                name: "f".to_string(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "additionalProperties": ap
+                })),
+                strict: None,
+            }];
+            let input = "<tool_call>f<arg_key>id</arg_key><arg_value>5</arg_value><arg_key>extra</arg_key><arg_value>5</arg_value></tool_call>";
+            assert_eq!(
+                parse_with(input, &tools).0,
+                [("f".to_string(), json!({"id": 5, "extra": "5"}))]
+            );
+        }
+    }
+
+    #[test]
+    fn test_root_conditional_dependent_schemas_and_if_then_else() {
+        use serde_json::json;
+        let tools = vec![ToolDefinition {
+            name: "pay".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["card", "bank"]},
+                    "card": {"type": "string"},
+                    "shared": {"type": ["integer", "string"]}
+                },
+                "dependentSchemas": {
+                    "card": {
+                        "properties": {"cvv": {"type": "integer"}}
+                    }
+                },
+                "allOf": [
+                    {
+                        "if": {"properties": {"mode": {"const": "card"}}},
+                        "then": {"properties": {"limit": {"type": "integer"}, "shared": {"type": "integer"}}}
+                    },
+                    {
+                        "if": {"properties": {"mode": {"const": "bank"}}},
+                        "then": {"properties": {"verified": {"type": "boolean"}}}
+                    }
+                ]
+            })),
+            strict: None,
+        }];
+        let input = concat!(
+            "<tool_call>pay",
+            "<arg_key>mode</arg_key><arg_value>bank</arg_value>",
+            "<arg_key>card</arg_key><arg_value>4242</arg_value>",
+            "<arg_key>cvv</arg_key><arg_value>123</arg_value>",
+            "<arg_key>limit</arg_key><arg_value>500</arg_value>",
+            "<arg_key>verified</arg_key><arg_value>true</arg_value>",
+            // `then` alone must NOT narrow unconditional `shared: ["integer", "string"]`
+            // when `mode` is `"bank"` (so `"007"` stays a string).
+            "<arg_key>shared</arg_key><arg_value>007</arg_value>",
+            "</tool_call>"
+        );
+        let (calls, _) = parse_with(input, &tools);
+        assert_eq!(
+            calls,
+            [(
+                "pay".to_string(),
+                json!({
+                    "mode": "bank",
+                    "card": "4242",
+                    "cvv": 123,
+                    "limit": 500,
+                    "verified": true,
+                    "shared": "007"
+                })
+            )]
+        );
+
+        // Two-branch `if`/`then`/`else` unions both branches for a conditionally defined key.
+        let tools_if_else = vec![ToolDefinition {
+            name: "f".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "if": {"properties": {"kind": {"const": "num"}}, "required": ["kind"]},
+                "then": {"properties": {"v": {"type": "integer"}}},
+                "else": {"properties": {"v": {"type": "boolean"}}}
+            })),
+            strict: None,
+        }];
+        assert_eq!(
+            parse_with(
+                "<tool_call>f<arg_key>kind</arg_key><arg_value>num</arg_value><arg_key>v</arg_key><arg_value>10</arg_value></tool_call>",
+                &tools_if_else
+            )
+            .0,
+            [("f".to_string(), json!({"kind": "num", "v": 10}))]
+        );
+        assert_eq!(
+            parse_with(
+                "<tool_call>f<arg_key>kind</arg_key><arg_value>flag</arg_value><arg_key>v</arg_key><arg_value>false</arg_value></tool_call>",
+                &tools_if_else
+            )
+            .0,
+            [("f".to_string(), json!({"kind": "flag", "v": false}))]
+        );
+
+        // Static boolean `if: false` ignores unreachable `then` and uses `else` unconditionally.
+        let tools_if_false = vec![ToolDefinition {
+            name: "f".to_string(),
+            parameters: Some(json!({
+                "if": false,
+                "then": {"properties": {"v": {"type": "integer"}}},
+                "else": {"properties": {"v": {"type": "string"}}}
+            })),
+            strict: None,
+        }];
+        assert_eq!(
+            parse_with(
+                "<tool_call>f<arg_key>v</arg_key><arg_value>42</arg_value></tool_call>",
+                &tools_if_false
+            )
+            .0,
+            [("f".to_string(), json!({"v": "42"}))]
+        );
+    }
+
+    #[test]
+    fn test_root_spec_edge_cases_and_budget_bounds() {
+        use serde_json::json;
+
+        // `anyOf`/`oneOf` with boolean `true` branch leaves the key unconstrained (untyped).
+        for kw in ["anyOf", "oneOf"] {
+            let params = json!({
+                kw: [true, {"properties": {"v": {"type": "integer"}}}]
+            });
+            assert_eq!(parse_arg(&params, "42"), json!("42"), "{kw}");
+        }
+
+        // `additionalProperties: true` evaluates all keys so `unevaluatedProperties` does not apply.
+        let ap_true_with_uneval = json!({
+            "type": "object",
+            "additionalProperties": true,
+            "unevaluatedProperties": {"type": "integer"}
+        });
+        assert_eq!(parse_arg(&ap_true_with_uneval, "42"), json!("42"));
+
+        // Per 2020-12 §10.3.2.3, adjacent `additionalProperties` still applies to `allOf` keys.
+        let allof_plus_ap = json!({
+            "allOf": [{"properties": {"v": {}}}],
+            "additionalProperties": {"type": "integer"}
+        });
+        assert_eq!(parse_arg(&allof_plus_ap, "42"), json!(42));
+
+        // Direct `properties` survives budget exhaustion in a huge sibling `oneOf`.
+        let huge_variants: Vec<Value> = (0..1200)
+            .map(|i| json!({"properties": {format!("k{i}"): {"type": "string"}}}))
+            .collect();
+        let huge_schema = json!({
+            "type": "object",
+            "properties": {"v": {"type": "integer"}},
+            "oneOf": huge_variants
+        });
+        assert_eq!(parse_arg(&huge_schema, "42"), json!(42));
+
+        // Pattern-heavy schema (5,000 patterns) is bounded by the work budget and finishes fast.
+        let mut many_patterns = serde_json::Map::new();
+        for i in 0..5000 {
+            many_patterns.insert(format!("^p{i}_"), json!({"type": "integer"}));
+        }
+        let pattern_heavy = json!({
+            "type": "object",
+            "properties": {"v": {"type": "integer"}},
+            "patternProperties": many_patterns
+        });
+        assert_eq!(parse_arg(&pattern_heavy, "42"), json!(42));
+
+        // OpenAPI 3.0 `nullable: true` without a sibling `type` preserves `NULL` across
+        // `$ref`, `allOf`, `anyOf`, and `enum`.
+        for schema in [
+            json!({
+                "$defs": {"Count": {"type": "integer"}},
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/Count", "nullable": true}}
+            }),
+            json!({
+                "$defs": {"Count": {"type": "integer"}},
+                "type": "object",
+                "properties": {"v": {"allOf": [{"$ref": "#/$defs/Count"}], "nullable": true}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {"v": {"anyOf": [{"type": "integer"}], "nullable": true}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {"v": {"enum": ["a", "b"], "nullable": true}}
+            }),
+        ] {
+            assert_eq!(parse_arg(&schema, "null"), Value::Null, "{schema}");
+        }
+
+        // An oversized `patternProperties` entry is skipped (`continue`) without aborting
+        // subsequent valid short patterns.
+        let oversized_pattern = format!("^a{}_", "x".repeat(300));
+        let mut mixed_patterns = serde_json::Map::new();
+        mixed_patterns.insert(oversized_pattern, json!({"type": "string"}));
+        mixed_patterns.insert("^v$".to_string(), json!({"type": "integer"}));
+        let mixed_pattern_schema = json!({
+            "type": "object",
+            "patternProperties": mixed_patterns
+        });
+        assert_eq!(parse_arg(&mixed_pattern_schema, "42"), json!(42));
+    }
+
+    #[test]
+    fn test_root_cyclic_refs_and_percent_encoded_refs_terminate() {
+        use serde_json::json;
+        // Direct and mutual root cycles terminate safely with untyped fallback.
+        for params in [
+            json!({"$ref": "#"}),
+            json!({
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"$ref": "#/$defs/A"}
+                },
+                "$ref": "#/$defs/A"
+            }),
+            json!({
+                "$defs": {
+                    "A": {"allOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/A"}]}
+                },
+                "$ref": "#/$defs/A"
+            }),
+        ] {
+            assert_eq!(parse_arg(&params, "42"), json!("42"), "{params}");
+        }
+
+        // Cyclic root that ALSO defines `v: integer` still resolves `v` without exhausting budget.
+        let cyclic_with_prop = json!({
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"v": {"type": "integer"}},
+                    "allOf": [{"$ref": "#/$defs/Node"}]
+                }
+            },
+            "$ref": "#/$defs/Node"
+        });
+        assert_eq!(parse_arg(&cyclic_with_prop, "42"), json!(42));
+
+        // Percent-encoded `$defs` key resolves cleanly.
+        let encoded_ref = json!({
+            "$defs": {
+                "base record": {
+                    "type": "object",
+                    "properties": {"v": {"type": "integer"}}
+                }
+            },
+            "$ref": "#/$defs/base%20record"
+        });
+        assert_eq!(parse_arg(&encoded_ref, "42"), json!(42));
     }
 }

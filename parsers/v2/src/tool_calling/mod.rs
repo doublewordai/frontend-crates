@@ -18,6 +18,7 @@ mod registry;
 /// Shared marker-scan core. Crate-visible because `crate::unified` builds on the
 /// same scanner rather than reimplementing marker handling.
 pub(crate) mod scan;
+pub(crate) mod schema;
 pub mod traits;
 /// Vendored batch extraction copied from v1 so v2 is standalone (see module docs).
 mod v1core;
@@ -31,7 +32,7 @@ pub use registry::{
     REGISTERED_FAMILIES, create_tool_parser_for_family, structural_tag_builder_for_family,
 };
 
-/// Returns whether `function_name` declares `key` in its schema `properties`.
+/// Returns whether `function_name` declares `key` in its parameter schema.
 pub(crate) fn tool_declares_parameter(
     tools: &[traits::Tool],
     function_name: &str,
@@ -40,9 +41,7 @@ pub(crate) fn tool_declares_parameter(
     tools
         .iter()
         .find(|tool| tool.name == function_name)
-        .and_then(|tool| tool.parameters.get("properties"))
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|props| props.contains_key(key))
+        .is_some_and(|tool| schema::schema_declares_property(&tool.parameters, key))
 }
 
 /// Returns whether `function_name` declares `key` in its v1core `ToolDefinition` schema.
@@ -51,15 +50,18 @@ pub(crate) fn v1_tool_declares_parameter(
     function_name: &str,
     key: &str,
 ) -> bool {
-    tools
+    let Some(params) = tools
         .and_then(|tools| tools.iter().find(|tool| tool.name == function_name))
         .and_then(|tool| tool.parameters.as_ref())
-        .and_then(|params| {
-            params
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .or_else(|| params.as_object())
-        })
+    else {
+        return false;
+    };
+    if schema::schema_declares_property(params, key) {
+        return true;
+    }
+    params
+        .as_object()
+        .filter(|obj| !schema::looks_like_json_schema(obj))
         .is_some_and(|props| props.contains_key(key))
 }
 

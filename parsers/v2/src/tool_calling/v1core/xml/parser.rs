@@ -12,6 +12,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::tool_calling::resolve_xml_parameter_key;
+use crate::tool_calling::schema::{
+    SchemaTypes, looks_like_json_schema, param_types_for_root, schema_declares_property,
+};
 
 use super::super::ToolDefinition;
 use super::super::config::XmlParserConfig;
@@ -346,20 +349,30 @@ pub fn parse_tool_call_block(
             }
         }
 
-        // Get parameter config for this function
+        // Get parameter config and root schema for this function
         let param_config = get_arguments_config(function_name, tools);
+        let root_schema = tools
+            .and_then(|tools| tools.iter().find(|t| t.name == function_name))
+            .and_then(|t| t.parameters.as_ref());
 
         // Parse parameters from the function body.
         let mut parameters: HashMap<String, ParsedValue> = HashMap::new();
 
         for param_cap in parameter_regex.captures_iter(function_body) {
             let param_name_raw = param_cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            let param_name =
-                resolve_xml_parameter_key(param_name_raw, |key| param_config.contains_key(key));
+            let param_name = resolve_xml_parameter_key(param_name_raw, |key| {
+                param_config.contains_key(key)
+                    || root_schema.is_some_and(|root| schema_declares_property(root, key))
+            });
             let param_value = param_cap.get(2).map(|m| m.as_str()).unwrap_or("");
 
             if !param_name.is_empty() {
-                let parsed_value = convert_param_value(param_value, param_name, &param_config);
+                let parsed_value = convert_param_value_with_root(
+                    param_value,
+                    param_name,
+                    &param_config,
+                    root_schema,
+                );
                 parameters.insert(param_name.to_string(), parsed_value);
             }
         }
@@ -403,8 +416,10 @@ fn get_arguments_config(
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
                     }
-                } else if let Some(params_obj) = params.as_object() {
-                    // If no "properties" field, treat the whole thing as the config
+                } else if let Some(params_obj) = params.as_object()
+                    && !looks_like_json_schema(params_obj)
+                {
+                    // Legacy flat `{ param_name: { type: ... } }` config without `"properties"`.
                     return params_obj
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -506,10 +521,20 @@ fn get_arguments_config(
 /// - Booleans: "boolean", "bool", "binary"
 /// - Objects: "object", "dict", "dictionary"
 /// - Arrays: "array", "arr", "list"
+#[cfg(test)]
 fn convert_param_value(
     param_value: &str,
     param_name: &str,
     param_config: &HashMap<String, Value>,
+) -> ParsedValue {
+    convert_param_value_with_root(param_value, param_name, param_config, None)
+}
+
+fn convert_param_value_with_root(
+    param_value: &str,
+    param_name: &str,
+    param_config: &HashMap<String, Value>,
+    root_schema: Option<&Value>,
 ) -> ParsedValue {
     // HTML unescape and trim
     let param_value = html_unescape(param_value.trim());
@@ -519,8 +544,11 @@ fn convert_param_value(
         return Value::Null.into();
     }
 
-    // Check if parameter is in config
-    if !param_config.contains_key(param_name) {
+    let param_schema = param_config.get(param_name);
+    let resolved_types = root_schema.and_then(|root| param_types_for_root(root, param_name));
+
+    // Check if parameter is declared directly or via root schema composition
+    if param_schema.is_none() && resolved_types.is_none() {
         tracing::debug!(
             param_name_len = param_name.len(),
             "Parsed parameter is not defined in the tool parameters, directly returning the string value."
@@ -529,29 +557,40 @@ fn convert_param_value(
     }
 
     // Get the type from schema.
-    let param_schema = param_config.get(param_name);
+    // Prefer resolved root schema types (which intersect `properties`,
+    // `patternProperties`, `$ref`, `allOf`, `anyOf`/`oneOf`, etc.), falling
+    // back to a direct scalar `"type"` string for legacy/custom aliases.
     let direct_type = param_schema
         .and_then(|v| v.get("type"))
         .and_then(|t| t.as_str())
         .map(|t| t.to_lowercase());
 
-    let param_type = match direct_type {
-        Some(t) => t,
-        None => {
-            // No scalar `type` string. The schema may still constrain the value
-            // via a union: `anyOf`/`oneOf`, a `type: [..]` array, or OpenAPI
-            // `nullable`. Resolve the allowed alternatives and coerce ONLY to a
-            // type the union permits — a bare `42` for `anyOf:[string,null]`
-            // must stay the string "42", not become the JSON number 42. When no
-            // union is present, fall back to the documented string behavior.
-            if let Some(schema) = param_schema {
-                let allowed = collect_allowed_types(schema);
-                if !allowed.is_empty() {
-                    return coerce_union_value(&param_value, &allowed);
-                }
+    let param_type = if let Some(types) = resolved_types {
+        if let Some(single) = types.single() {
+            single.to_string()
+        } else {
+            let allowed = schema_types_to_allowed_set(types);
+            if !allowed.is_empty() {
+                return coerce_union_value(&param_value, &allowed);
             }
             "string".to_string()
         }
+    } else if let Some(t) = direct_type {
+        t
+    } else {
+        // No scalar `type` string. The schema may still constrain the value
+        // via a union: `anyOf`/`oneOf`, a `type: [..]` array, or OpenAPI
+        // `nullable`. Resolve the allowed alternatives and coerce ONLY to a
+        // type the union permits — a bare `42` for `anyOf:[string,null]`
+        // must stay the string "42", not become the JSON number 42. When no
+        // union is present, fall back to the documented string behavior.
+        if let Some(schema) = param_schema {
+            let allowed = collect_allowed_types(schema);
+            if !allowed.is_empty() {
+                return coerce_union_value(&param_value, &allowed);
+            }
+        }
+        "string".to_string()
     };
 
     // The follow `match` block follows this rough pattern for each block:
@@ -746,6 +785,32 @@ fn categorize_type(name: &str) -> Option<SchemaType> {
     } else {
         None
     }
+}
+
+fn schema_types_to_allowed_set(types: SchemaTypes) -> HashSet<SchemaType> {
+    let mut out = HashSet::new();
+    if types.admits(SchemaTypes::NULL) {
+        out.insert(SchemaType::Null);
+    }
+    if types.admits(SchemaTypes::BOOLEAN) {
+        out.insert(SchemaType::Boolean);
+    }
+    if types.admits(SchemaTypes::INTEGER) {
+        out.insert(SchemaType::Integer);
+    }
+    if types.admits(SchemaTypes::NUMBER) {
+        out.insert(SchemaType::Number);
+    }
+    if types.admits(SchemaTypes::STRING) {
+        out.insert(SchemaType::String);
+    }
+    if types.admits(SchemaTypes::ARRAY) {
+        out.insert(SchemaType::Array);
+    }
+    if types.admits(SchemaTypes::OBJECT) {
+        out.insert(SchemaType::Object);
+    }
+    out
 }
 
 /// Collect the set of types a (possibly union) schema allows, walking
@@ -1145,5 +1210,61 @@ mod coderabbit_fix_tests {
         let content = content.unwrap();
         assert!(content.contains("Intro"), "prefix kept: {content:?}");
         assert!(content.contains("mid"), "trailing kept: {content:?}");
+    }
+
+    #[test]
+    fn test_xml_v2_root_ref_allof_and_additional_properties() {
+        let cfg = XmlParserConfig::default();
+        let tools = vec![
+            ToolDefinition {
+                name: "submit_ref_sibling".to_string(),
+                parameters: Some(json!({
+                    "$defs": {
+                        "base_record": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "integer"},
+                                "label": {"type": "string"}
+                            },
+                            "required": ["id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "$ref": "#/$defs/base_record",
+                    "required": ["label"]
+                })),
+            },
+            ToolDefinition {
+                name: "composed".to_string(),
+                parameters: Some(json!({
+                    "allOf": [
+                        {"properties": {"ok": {"type": "boolean"}}},
+                        {"required": ["ok"]}
+                    ],
+                    "unevaluatedProperties": {"type": "integer"}
+                })),
+            },
+            ToolDefinition {
+                name: "flat_with_keyword_name".to_string(),
+                parameters: Some(json!({
+                    "type": {"type": "string"},
+                    "count": {"type": "integer"}
+                })),
+            },
+        ];
+        let msg = "<tool_call><function=submit_ref_sibling><parameter=id>42</parameter><parameter=label>ready</parameter></function></tool_call>";
+        let (calls, _) = try_tool_call_parse_xml(msg, &cfg, Some(&tools)).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"id": 42, "label": "ready"}));
+
+        let msg2 = "<tool_call><function=composed><parameter=ok>true</parameter><parameter=n>7</parameter></function></tool_call>";
+        let (calls2, _) = try_tool_call_parse_xml(msg2, &cfg, Some(&tools)).unwrap();
+        let args2: Value = serde_json::from_str(&calls2[0].function.arguments).unwrap();
+        assert_eq!(args2, json!({"ok": true, "n": 7}));
+
+        let msg3 = "<tool_call><function=flat_with_keyword_name><parameter=type>alert</parameter><parameter=count>7</parameter></function></tool_call>";
+        let (calls3, _) = try_tool_call_parse_xml(msg3, &cfg, Some(&tools)).unwrap();
+        let args3: Value = serde_json::from_str(&calls3[0].function.arguments).unwrap();
+        assert_eq!(args3, json!({"type": "alert", "count": 7}));
     }
 }
