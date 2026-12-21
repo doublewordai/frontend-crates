@@ -1,0 +1,10 @@
+# Nextest profile configuration for CI and local test runs.
+#
+# `init_pool_arms_fanout_and_pins_the_thread_count` inspects `/proc/self/task/*/comm`
+# immediately after arming a 2-thread rayon pool. Under heavy concurrent CPU
+# saturation from sibling conformance tests on 4-core runners, the second worker
+# thread can lose the thread-naming race before `read_dir("/proc/self/task")`.
+# Running this 6ms test exclusively matches `cargo test` binary isolation.
+[[profile.default.overrides]]
+filter = 'package(dynamo-mm-preprocessor) & test(=init_pool_arms_fanout_and_pins_the_thread_count)'
+threads-required = 'num-cpus'
