@@ -70,7 +70,7 @@ use dynamo_parsers_v2::ToolStreamResult;
 /// `function_name`. All subsequent deltas for the same `index` carry only
 /// `function_arguments`. This is the OpenAI streaming contract:
 /// name is committed once, arguments are streamed as fragments.
-#[pyclass(name = "ToolCallChunk", get_all, frozen)]
+#[pyclass(name = "ToolCallChunk", get_all, frozen, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyToolCallChunk {
     /// Zero-based call index. Parallel tool calls use different indices.
