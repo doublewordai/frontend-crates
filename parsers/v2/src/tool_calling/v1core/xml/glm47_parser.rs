@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::tool_calling::schema::{SchemaTypes, param_types_for_root};
 use crate::tool_calling::{resolve_parameter_key, v1_tool_declares_parameter};
 
 use super::super::ToolDefinition;
@@ -504,22 +505,21 @@ fn coerce_value(raw: &str, schema_type: Option<&str>) -> ParsedValue {
 }
 
 /// Look up the JSON Schema type for a parameter by name from a tool's parameter schema.
-fn get_param_schema_type<'a>(
-    tools: Option<&'a [ToolDefinition]>,
+fn get_param_schema_type(
+    tools: Option<&[ToolDefinition]>,
     function_name: &str,
     param_name: &str,
     raw: &str,
-) -> Option<&'a str> {
+) -> Option<&'static str> {
     let tool = tools?.iter().find(|t| t.name == function_name)?;
-    let schema = tool.parameters.as_ref()?;
-    let props = schema.get("properties")?;
-    let param = props.get(param_name)?;
+    let root = tool.parameters.as_ref()?;
+    let types = param_types_for_root(root, param_name)?;
     // Prefer string in unions because JSON-looking text is ambiguous.
-    if schema_has_type(param, "string") {
+    if types.admits(SchemaTypes::STRING) {
         return Some("string");
     }
-    if let Some(schema_type) = param.get("type").and_then(Value::as_str) {
-        return Some(schema_type);
+    if let Some(single) = types.single() {
+        return Some(single);
     }
     // Select a scalar hint from a union using the JSON value, not branch order.
     let raw = raw.trim();
@@ -530,59 +530,21 @@ fn get_param_schema_type<'a>(
         return None;
     }
     // Preserve the integer coercer's arbitrary-length path before Value's numeric limit.
-    let candidates: &[&str] = if super::parsed_value::is_integer_literal(raw) {
-        &["integer", "number"]
-    } else {
-        match serde_json::from_str::<Value>(raw).ok()? {
-            Value::Null => &["null"],
-            Value::Bool(_) => &["boolean"],
-            Value::Number(_) => &["number"],
-            _ => &[],
+    if super::parsed_value::is_integer_literal(raw) {
+        if types.admits(SchemaTypes::INTEGER) {
+            return Some("integer");
         }
-    };
-    candidates
-        .iter()
-        .copied()
-        .find(|candidate| schema_has_type(param, candidate))
-}
-
-fn schema_has_type(schema: &Value, expected: &str) -> bool {
-    schema_type_match(schema, expected) == Some(true)
-}
-
-// None means no type hint: e.g. minLength alone must not exclude an allOf sibling's type.
-fn schema_type_match(schema: &Value, expected: &str) -> Option<bool> {
-    let matches = |ty: &Value| {
-        ty.as_str() == Some(expected) || (expected == "integer" && ty.as_str() == Some("number"))
-    };
-    let mut hint = schema.get("type").map(|ty| {
-        ty.as_array()
-            .map_or_else(|| matches(ty), |types| types.iter().any(matches))
-    });
-    for keyword in ["anyOf", "oneOf", "allOf"] {
-        let Some(options) = schema.get(keyword).and_then(Value::as_array) else {
-            continue;
-        };
-        let branches = options
-            .iter()
-            .map(|option| schema_type_match(option, expected));
-        let branch_hint = if keyword == "allOf" {
-            branches.flatten().reduce(|left, right| left && right)
-        } else {
-            branches
-                .reduce(|left, right| match (left, right) {
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                })
-                .flatten()
-        };
-        hint = match (hint, branch_hint) {
-            (Some(left), Some(right)) => Some(left && right),
-            (left, right) => left.or(right),
-        };
+        if types.admits(SchemaTypes::NUMBER) {
+            return Some("number");
+        }
+        return None;
     }
-    hint
+    match serde_json::from_str::<Value>(raw).ok()? {
+        Value::Null if types.admits(SchemaTypes::NULL) => Some("null"),
+        Value::Bool(_) if types.admits(SchemaTypes::BOOLEAN) => Some("boolean"),
+        Value::Number(_) if types.admits(SchemaTypes::NUMBER) => Some("number"),
+        _ => None,
+    }
 }
 
 /// Parse a single GLM-4.7 tool call block
@@ -820,5 +782,60 @@ mod tests {
             );
             assert_eq!(args["untyped"], serde_json::json!([1, 2, 3]));
         }
+    }
+
+    #[test]
+    fn test_root_ref_allof_oneof_additional_properties_and_cycles() {
+        use serde_json::json;
+        let config = get_test_config();
+        let tools = vec![
+            ToolDefinition {
+                name: "submit_ref_sibling".to_string(),
+                parameters: Some(json!({
+                    "$defs": {
+                        "base_record": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "integer"},
+                                "label": {"type": "string"}
+                            },
+                            "required": ["id"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "$ref": "#/$defs/base_record",
+                    "required": ["label"]
+                })),
+            },
+            ToolDefinition {
+                name: "composed".to_string(),
+                parameters: Some(json!({
+                    "allOf": [
+                        {"properties": {"ok": {"type": "boolean"}}},
+                        {"required": ["ok"]}
+                    ],
+                    "unevaluatedProperties": {"type": "integer"}
+                })),
+            },
+            ToolDefinition {
+                name: "cyclic".to_string(),
+                parameters: Some(json!({"$ref": "#"})),
+            },
+        ];
+
+        let msg1 = "<tool_call>submit_ref_sibling<arg_key>id</arg_key><arg_value>42</arg_value><arg_key>label</arg_key><arg_value>ready</arg_value></tool_call>";
+        let (calls, _) = try_tool_call_parse_glm47(msg1, &config, Some(&tools)).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"id": 42, "label": "ready"}));
+
+        let msg2 = "<tool_call>composed<arg_key>ok</arg_key><arg_value>true</arg_value><arg_key>extra</arg_key><arg_value>9</arg_value></tool_call>";
+        let (calls2, _) = try_tool_call_parse_glm47(msg2, &config, Some(&tools)).unwrap();
+        let args2: Value = serde_json::from_str(&calls2[0].function.arguments).unwrap();
+        assert_eq!(args2, json!({"ok": true, "extra": 9}));
+
+        let msg3 = "<tool_call>cyclic<arg_key>x</arg_key><arg_value>42</arg_value></tool_call>";
+        let (calls3, _) = try_tool_call_parse_glm47(msg3, &config, Some(&tools)).unwrap();
+        let args3: Value = serde_json::from_str(&calls3[0].function.arguments).unwrap();
+        assert_eq!(args3, json!({"x": "42"}));
     }
 }

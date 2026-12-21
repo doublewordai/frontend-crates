@@ -13,6 +13,7 @@ pub mod json;
 pub mod parsers;
 pub mod pythonic;
 pub mod response;
+pub(crate) mod schema;
 pub mod structural_tag;
 #[cfg(test)]
 pub mod tests;
@@ -37,7 +38,9 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// Returns whether `function_name` declares `key` in its schema `properties`.
+/// Returns whether `function_name` declares `key` in its parameter schema
+/// (directly in `properties` or via `$ref`, `allOf`, `anyOf`, `oneOf`,
+/// `if`/`then`/`else`, `dependentSchemas`, `required`, or object `const`/`enum`).
 pub(crate) fn tool_declares_parameter(
     tools: Option<&[ToolDefinition]>,
     function_name: &str,
@@ -46,9 +49,7 @@ pub(crate) fn tool_declares_parameter(
     tools
         .and_then(|tools| tools.iter().find(|t| t.name == function_name))
         .and_then(|tool| tool.parameters.as_ref())
-        .and_then(|params| params.get("properties"))
-        .and_then(Value::as_object)
-        .is_some_and(|props| props.contains_key(key))
+        .is_some_and(|params| schema::schema_declares_property(params, key))
 }
 
 /// Resolve a raw parameter key against declared schema properties.
