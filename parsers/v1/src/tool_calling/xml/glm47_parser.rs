@@ -3372,6 +3372,43 @@ mod tests {
             "patternProperties": many_patterns
         });
         assert_eq!(parse_arg(&pattern_heavy, "42"), json!(42));
+
+        // OpenAPI 3.0 `nullable: true` without a sibling `type` preserves `NULL` across
+        // `$ref`, `allOf`, `anyOf`, and `enum`.
+        for schema in [
+            json!({
+                "$defs": {"Count": {"type": "integer"}},
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/Count", "nullable": true}}
+            }),
+            json!({
+                "$defs": {"Count": {"type": "integer"}},
+                "type": "object",
+                "properties": {"v": {"allOf": [{"$ref": "#/$defs/Count"}], "nullable": true}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {"v": {"anyOf": [{"type": "integer"}], "nullable": true}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {"v": {"enum": ["a", "b"], "nullable": true}}
+            }),
+        ] {
+            assert_eq!(parse_arg(&schema, "null"), Value::Null, "{schema}");
+        }
+
+        // An oversized `patternProperties` entry is skipped (`continue`) without aborting
+        // subsequent valid short patterns.
+        let oversized_pattern = format!("^a{}_", "x".repeat(300));
+        let mut mixed_patterns = serde_json::Map::new();
+        mixed_patterns.insert(oversized_pattern, json!({"type": "string"}));
+        mixed_patterns.insert("^v$".to_string(), json!({"type": "integer"}));
+        let mixed_pattern_schema = json!({
+            "type": "object",
+            "patternProperties": mixed_patterns
+        });
+        assert_eq!(parse_arg(&mixed_pattern_schema, "42"), json!(42));
     }
 
     #[test]

@@ -354,11 +354,6 @@ fn schema_types_constraint_obj(
         _ => None,
     };
     if let Some(mask) = type_mask {
-        let mask = if nullable {
-            mask | SchemaTypes::NULL
-        } else {
-            mask
-        };
         types = types.intersect(SchemaConstraint::Types(mask));
     }
 
@@ -425,6 +420,12 @@ fn schema_types_constraint_obj(
                 }
             }
         }
+    }
+    if nullable
+        && let SchemaConstraint::Types(mask) = types
+        && mask != 0
+    {
+        types = SchemaConstraint::Types(mask | SchemaTypes::NULL);
     }
     Ok(types)
 }
@@ -511,7 +512,12 @@ fn object_param_lookup_obj(
 
     if let Some(patterns) = obj.get("patternProperties").and_then(Value::as_object) {
         for (pattern, pat_schema) in patterns {
-            if pattern.len() > MAX_PATTERN_LEN || !budget.try_spend_pattern()? {
+            if pattern.len() > MAX_PATTERN_LEN {
+                budget.spend(1)?;
+                pattern_uncompiled = true;
+                continue;
+            }
+            if !budget.try_spend_pattern()? {
                 pattern_uncompiled = true;
                 break;
             }
