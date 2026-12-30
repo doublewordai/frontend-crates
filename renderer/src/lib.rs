@@ -35,6 +35,7 @@ use std::sync::Arc;
 pub use dynamo_tokenizers;
 
 pub mod deepseek;
+pub mod glm54;
 pub mod inkling;
 pub mod kimi_k3;
 mod python;
@@ -290,6 +291,14 @@ pub trait OAIPromptFormatter: Send + Sync + 'static {
     /// Message order for collecting media when the formatter reorders tool results.
     fn media_message_order(&self, _req: &dyn OAIChatLikeRequest) -> Option<Vec<usize>> {
         None
+    }
+
+    /// Returns `true` when this formatter natively parses JSON-string
+    /// `tool_calls[].function.arguments` directly from [`OAIChatLikeRequest::typed_messages`],
+    /// so callers (such as Dynamo's `OpenAIPreprocessor`) can skip pre-serializing the
+    /// entire conversation through `NormalizedArgsRequest`.
+    fn handles_tool_call_arg_normalization(&self) -> bool {
+        false
     }
 
     fn render_prompt(&self, req: &dyn OAIChatLikeRequest) -> Result<RenderedPrompt> {

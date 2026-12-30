@@ -15,6 +15,7 @@ mod tokcfg;
 
 use super::{OAIPromptFormatter, PromptFormatter};
 pub use oai::may_be_fix_tool_schema;
+pub(crate) use tokcfg::write_py_json;
 pub use tokcfg::{ChatTemplate, ChatTemplateValue};
 
 /// If the model is a DeepSeek family whose HF repo doesn't ship a Jinja
@@ -145,6 +146,24 @@ pub fn native_formatter_for(
 
 impl PromptFormatter {
     pub fn from_parts(
+        config: ChatTemplate,
+        context: ContextMixins,
+        exclude_tools_when_tool_choice_none: bool,
+    ) -> Result<PromptFormatter> {
+        if let Some(formatter) =
+            super::glm54::try_from_chat_template(&config, exclude_tools_when_tool_choice_none)
+        {
+            tracing::info!("Matched GLM-5.4 chat template, using native Rust formatter");
+            return Ok(Self::OAI(Arc::new(formatter)));
+        }
+        Self::from_parts_jinja(config, context, exclude_tools_when_tool_choice_none)
+    }
+
+    /// Build the generic MiniJinja formatter without native fast-path dispatch.
+    /// Used by differential tests and benchmarks to compare native formatters
+    /// byte-for-byte against the reference Jinja template.
+    #[doc(hidden)]
+    pub fn from_parts_jinja(
         config: ChatTemplate,
         context: ContextMixins,
         exclude_tools_when_tool_choice_none: bool,
