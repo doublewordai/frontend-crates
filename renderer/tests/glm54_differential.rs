@@ -1157,40 +1157,109 @@ fn validation_and_error_parity() {
     ));
 
     // Malformed tool_call arguments JSON returns Err on both
-    let bad_args_req = TypedRequest::from_json(json!({
-        "model": "zai-org/GLM-5.4",
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "f", "arguments": "{broken"}
-                }]
-            }
-        ]
-    }));
-    assert!(native.render(&bad_args_req).is_err());
-    assert!(jinja.render(&bad_args_req).is_err());
+    for bad in ["{broken", "{} extra", "[1, 2] trailing"] {
+        let bad_args_req = TypedRequest::from_json(json!({
+            "model": "zai-org/GLM-5.4",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": bad}
+                    }]
+                }
+            ]
+        }));
+        assert!(
+            native.render(&bad_args_req).is_err(),
+            "native typed path must reject malformed arguments {bad:?}"
+        );
+        assert!(
+            native.render(&bad_args_req.without_typed()).is_err(),
+            "native JSON fallback path must reject malformed arguments {bad:?}"
+        );
+        assert!(
+            jinja
+                .render(&TypedRequest::from_json(json!({
+                    "model": "zai-org/GLM-5.4",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "f", "arguments": bad}
+                            }]
+                        }
+                    ]
+                })))
+                .is_err(),
+            "jinja must reject malformed arguments {bad:?}"
+        );
+    }
 
-    // Non-object JSON arguments returns Err on both
-    let arr_args_req = TypedRequest::from_json(json!({
-        "model": "zai-org/GLM-5.4",
-        "messages": [
+    // Valid non-object JSON arguments substitute `{}` (matching Dynamo's
+    // `normalize_tool_call_arguments` contract) on both typed and JSON fallback paths.
+    let expected_empty = jinja
+        .render(&TypedRequest::from_json(json!({
+            "model": "zai-org/GLM-5.4",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": "{}"}
+                    }]
+                }
+            ]
+        })))
+        .unwrap();
+    for non_obj in ["null", "[1, 2, 3]", "42", "true", "\"scalar\""] {
+        let req = TypedRequest::from_json(json!({
+            "model": "zai-org/GLM-5.4",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": non_obj}
+                    }]
+                }
+            ]
+        }));
+        assert_eq!(
+            native.render(&req).unwrap(),
+            expected_empty,
+            "typed path must substitute {{}} for non-object JSON {non_obj}"
+        );
+        assert_eq!(
+            native.render(&req.without_typed()).unwrap(),
+            expected_empty,
+            "JSON fallback path must substitute {{}} for non-object JSON {non_obj}"
+        );
+    }
+    // Also cover pre-parsed non-object JSON values on the raw JSON fallback path.
+    for non_obj_val in [json!(null), json!([1, 2]), json!(42), json!(true)] {
+        let raw = RawJsonRequest::new(json!([
             {"role": "user", "content": "hi"},
             {
                 "role": "assistant",
                 "tool_calls": [{
                     "id": "c1",
                     "type": "function",
-                    "function": {"name": "f", "arguments": "[1, 2, 3]"}
+                    "function": {"name": "f", "arguments": non_obj_val}
                 }]
             }
-        ]
-    }));
-    assert!(native.render(&arr_args_req).is_err());
-    assert!(jinja.render(&arr_args_req).is_err());
+        ]));
+        assert_eq!(native.render(&raw).unwrap(), expected_empty);
+    }
 }
 
 #[test]

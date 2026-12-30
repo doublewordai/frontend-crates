@@ -822,42 +822,47 @@ impl<'de> Visitor<'de> for ArgsObjectVisitor {
         Ok(entries)
     }
 
-    // Valid non-object JSON (null, bool, number, string, array): reject just like
-    // MiniJinja's `_args | items`, which fails when `_args` is not a mapping.
+    // Valid non-object JSON (null, bool, number, string, array): warn and substitute `{}`
+    // to preserve production parity with Dynamo's `normalize_tool_call_arguments`, which
+    // substitutes an empty object for non-object JSON so legacy/null/array historical tool
+    // arguments keep rendering (`<tool_call>NAME</tool_call>`) while malformed JSON still
+    // fails validation.
     fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got null",
-        ))
+        tracing::warn!("tool_call arguments parsed to null; substituting {{}} for template safety");
+        Ok(Vec::new())
     }
 
     fn visit_bool<E: de::Error>(self, _v: bool) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got bool",
-        ))
+        tracing::warn!("tool_call arguments parsed to bool; substituting {{}} for template safety");
+        Ok(Vec::new())
     }
 
     fn visit_i64<E: de::Error>(self, _v: i64) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got number",
-        ))
+        tracing::warn!(
+            "tool_call arguments parsed to number; substituting {{}} for template safety"
+        );
+        Ok(Vec::new())
     }
 
     fn visit_u64<E: de::Error>(self, _v: u64) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got number",
-        ))
+        tracing::warn!(
+            "tool_call arguments parsed to number; substituting {{}} for template safety"
+        );
+        Ok(Vec::new())
     }
 
     fn visit_f64<E: de::Error>(self, _v: f64) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got number",
-        ))
+        tracing::warn!(
+            "tool_call arguments parsed to number; substituting {{}} for template safety"
+        );
+        Ok(Vec::new())
     }
 
     fn visit_str<E: de::Error>(self, _v: &str) -> std::result::Result<Self::Value, E> {
-        Err(E::custom(
-            "tool_call arguments must be a JSON object, got string",
-        ))
+        tracing::warn!(
+            "tool_call arguments parsed to string; substituting {{}} for template safety"
+        );
+        Ok(Vec::new())
     }
 
     fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -865,9 +870,10 @@ impl<'de> Visitor<'de> for ArgsObjectVisitor {
         A: de::SeqAccess<'de>,
     {
         while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-        Err(de::Error::custom(
-            "tool_call arguments must be a JSON object, got array",
-        ))
+        tracing::warn!(
+            "tool_call arguments parsed to array; substituting {{}} for template safety"
+        );
+        Ok(Vec::new())
     }
 }
 
@@ -1293,8 +1299,11 @@ fn write_json_assistant(
                 Some(JsonValue::String(s)) => {
                     write_tool_call_args_from_str(out, json_buf, s)?;
                 }
-                Some(other) => {
-                    bail!("tool_call arguments must be an object, got: {other}");
+                Some(_) => {
+                    tracing::warn!(
+                        "tool_call arguments is a non-object JSON value; \
+                         substituting {{}} for template safety"
+                    );
                 }
                 None => {
                     bail!("tool_call missing arguments");
