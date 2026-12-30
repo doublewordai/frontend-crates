@@ -115,7 +115,7 @@ pub struct GenerationConfig {
 /// `": "`). serde_json's `CompactFormatter` writes `","`/`":"` instead, and
 /// chat templates embed these strings directly into the prompt, so the
 /// separator choice is model-visible.
-struct PyJsonFormatter;
+pub(crate) struct PyJsonFormatter;
 
 impl serde_json::ser::Formatter for PyJsonFormatter {
     fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
@@ -144,6 +144,16 @@ impl serde_json::ser::Formatter for PyJsonFormatter {
     {
         writer.write_all(b": ")
     }
+}
+
+/// Serialize a JSON value with Python's default `json.dumps(x, ensure_ascii=False)`
+/// formatting (`", "` / `": "` separators, no HTML escaping), matching [`tojson`].
+pub(crate) fn write_py_json<W: std::io::Write>(
+    writer: &mut W,
+    value: &serde_json::Value,
+) -> serde_json::Result<()> {
+    let mut serializer = serde_json::Serializer::with_formatter(writer, PyJsonFormatter);
+    value.serialize(&mut serializer)
 }
 
 /// Mirrors HF transformers' `tojson` filter, not stock Jinja2's. Transformers
