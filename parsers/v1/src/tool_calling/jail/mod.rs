@@ -18,6 +18,8 @@
 // at that point the jail-and-batch mechanism and this whole v1 crate are removed.
 
 pub mod annotated;
+mod glm47_stream;
+use glm47_stream::Glm47StreamCursor;
 mod guided_stream;
 use guided_stream::{GuidedDelta, GuidedStreamCursor, StreamedCall};
 mod kimi_k3_stream;
@@ -77,6 +79,7 @@ const KIMI_K3_LONGEST_MARKER: usize = SPACED_MESSAGE_CLOSE.len();
 #[derive(Debug, Clone)]
 enum StreamCursor {
     Guided(GuidedStreamCursor),
+    Glm47(Glm47StreamCursor),
     KimiK3(KimiK3StreamCursor),
     WrappedJson(WrappedJsonStreamCursor),
 }
@@ -85,6 +88,7 @@ impl StreamCursor {
     fn advance(&mut self, payload: &str, out: &mut Vec<GuidedDelta>) {
         match self {
             Self::Guided(cursor) => cursor.advance(payload, out),
+            Self::Glm47(cursor) => cursor.advance(payload, out),
             Self::KimiK3(cursor) => cursor.advance(payload, out),
             Self::WrappedJson(cursor) => cursor.advance(payload, out),
         }
@@ -93,6 +97,7 @@ impl StreamCursor {
     fn streamed(&self) -> &std::collections::BTreeMap<usize, StreamedCall> {
         match self {
             Self::Guided(cursor) => cursor.streamed(),
+            Self::Glm47(cursor) => cursor.streamed(),
             Self::KimiK3(cursor) => cursor.streamed(),
             Self::WrappedJson(cursor) => cursor.streamed(),
         }
@@ -101,6 +106,7 @@ impl StreamCursor {
     fn reset(&mut self) {
         match self {
             Self::Guided(cursor) => cursor.reset(),
+            Self::Glm47(cursor) => cursor.reset(),
             Self::KimiK3(cursor) => cursor.reset(),
             Self::WrappedJson(cursor) => cursor.reset(),
         }
@@ -120,6 +126,18 @@ fn is_kimi_k3_parser(parser: Option<&str>) -> bool {
 
 fn is_ergo_parser(parser: Option<&str>) -> bool {
     parser == Some("ergo")
+}
+
+fn glm47_parser_config(
+    parser: Option<&str>,
+) -> Option<&'static crate::tool_calling::config::Glm47ParserConfig> {
+    match parser
+        .and_then(|name| get_tool_parser_map().get(name))
+        .map(|config| &config.parser_config)
+    {
+        Some(ParserConfig::Glm47(config)) => Some(config),
+        _ => None,
+    }
 }
 
 fn contains_harmony_protocol(text: &str) -> bool {
@@ -540,6 +558,16 @@ impl ChoiceJailState {
             Some(StreamCursor::WrappedJson(WrappedJsonStreamCursor::ergo(
                 named_tool,
             )))
+        } else if let Some(glm47_config) = glm47_parser_config(tool_call_parser) {
+            tool_definitions
+                .filter(|defs| !defs.is_empty())
+                .map(|defs| {
+                    StreamCursor::Glm47(Glm47StreamCursor::new(
+                        glm47_config.clone(),
+                        defs,
+                        named_tool,
+                    ))
+                })
         } else {
             None
         };
@@ -740,6 +768,9 @@ impl ChoiceJailState {
                 emissions.push(ChoiceEmission::Trailing(trailing_choice));
             }
             self.begin_jail(format!("{marker}{suffix}"), None);
+            if choice.finish_reason.is_none() {
+                self.emit_guided_progress(choice, emissions);
+            }
             return;
         }
 

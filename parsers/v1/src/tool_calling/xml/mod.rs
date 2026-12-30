@@ -24,7 +24,12 @@ impl Serialize for OrderedArguments<'_> {
 }
 
 pub use super::response;
-pub(crate) use glm47_parser::BlockError as Glm47BlockError;
+pub(crate) use glm47_parser::{
+    BlockError as Glm47BlockError, Continuation as Glm47Continuation, Glm47Scanner,
+    LiteralBalance as Glm47LiteralBalance, Strength as Glm47Strength, Tag as Glm47Tag,
+    param_types as glm47_param_types,
+    serialize_coerced_param_value as glm47_serialize_coerced_param_value,
+};
 pub use glm47_parser::{
     Glm47StreamBoundary, contains_glm47_tag, detect_tool_call_start_glm47,
     find_complete_tool_call_end_position_glm47, find_tool_call_end_position_glm47,
