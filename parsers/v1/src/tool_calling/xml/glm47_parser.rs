@@ -655,7 +655,7 @@ fn coerce_value(raw: &str, schema_type: Option<&str>) -> ParsedValue {
 
 /// The types a declared parameter admits. `None` when the tool or the parameter is not
 /// declared, or its schema gives no usable type information.
-fn param_types(
+pub(crate) fn param_types(
     tools: Option<&[ToolDefinition]>,
     function_name: &str,
     param_name: &str,
@@ -720,6 +720,14 @@ fn coerce_param_value(raw: &str, types: Option<SchemaTypes>) -> ParsedValue {
     coerce_value(raw, types.admits(SchemaTypes::STRING).then_some("string"))
 }
 
+/// Coerce and serialize one GLM-4.7 argument value identically to `build_tool_call`.
+pub(crate) fn serialize_coerced_param_value(
+    raw: &str,
+    types: Option<SchemaTypes>,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&coerce_param_value(raw, types))
+}
+
 /// Whether an undeclared function name is a plausible identifier: an ASCII letter or `_`,
 /// then up to 127 ASCII letters, digits or `_ . : -`. Markup and prose are not names.
 fn is_plausible_tool_name(name: &str) -> bool {
@@ -733,7 +741,7 @@ fn is_plausible_tool_name(name: &str) -> bool {
 
 /// The six GLM-4.7 tool-call tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tag {
+pub(crate) enum Tag {
     CallStart,
     CallEnd,
     KeyStart,
@@ -752,7 +760,7 @@ impl Tag {
         Tag::ValueEnd,
     ];
 
-    fn text(self, config: &Glm47ParserConfig) -> &str {
+    pub(crate) fn text(self, config: &Glm47ParserConfig) -> &str {
         match self {
             Tag::CallStart => &config.tool_call_start,
             Tag::CallEnd => &config.tool_call_end,
@@ -766,7 +774,7 @@ impl Tag {
 
 /// How strongly a tag sequence after an `</arg_value>` reads as structure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Strength {
+pub(crate) enum Strength {
     /// A declared, not yet given parameter, or the end of the call followed by
     /// the end of the output or by a call to a declared tool.
     Strong,
@@ -776,7 +784,7 @@ enum Strength {
 }
 
 /// What follows a candidate `</arg_value>`.
-enum Continuation {
+pub(crate) enum Continuation {
     Structural(Strength),
     /// Not a structural continuation: the tag is text inside the value.
     Literal,
@@ -805,15 +813,15 @@ struct ScannedCall {
 /// Literal tag pairs inside an argument value. Markup a value holds is usually written
 /// whole (a heredoc that writes a GLM tool call, a test fixture), so an `</arg_value>`
 /// reached with every literal pair closed is preferred as the end of the value.
-#[derive(Default)]
-struct LiteralBalance {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiteralBalance {
     calls: usize,
     values: usize,
     unmatched_close: bool,
 }
 
 impl LiteralBalance {
-    fn add(&mut self, tag: Tag) {
+    pub(crate) fn add(&mut self, tag: Tag) {
         let (open, count) = match tag {
             Tag::CallStart => (true, &mut self.calls),
             Tag::CallEnd => (false, &mut self.calls),
@@ -830,7 +838,7 @@ impl LiteralBalance {
         }
     }
 
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.calls == 0 && self.values == 0 && !self.unmatched_close
     }
 }
@@ -865,7 +873,7 @@ impl LiteralBalance {
 /// after it already shows the next declared parameter or the next call to a declared tool.
 /// Otherwise the scan reports [`Scan::Undecided`] and the caller holds the text until more
 /// arrives or the stream ends.
-struct Glm47Scanner<'a> {
+pub(crate) struct Glm47Scanner<'a> {
     text: &'a str,
     config: &'a Glm47ParserConfig,
     tools: Option<&'a [ToolDefinition]>,
@@ -873,7 +881,7 @@ struct Glm47Scanner<'a> {
 }
 
 impl<'a> Glm47Scanner<'a> {
-    fn new(
+    pub(crate) fn new(
         text: &'a str,
         config: &'a Glm47ParserConfig,
         tools: Option<&'a [ToolDefinition]>,
@@ -887,14 +895,14 @@ impl<'a> Glm47Scanner<'a> {
         }
     }
 
-    fn skip_ws(&self, mut pos: usize) -> usize {
+    pub(crate) fn skip_ws(&self, mut pos: usize) -> usize {
         let rest = &self.text[pos..];
         pos += rest.len() - rest.trim_start().len();
         pos
     }
 
     /// The first tag at or after `from`, and where it starts.
-    fn next_tag(&self, from: usize) -> Option<(usize, Tag)> {
+    pub(crate) fn next_tag(&self, from: usize) -> Option<(usize, Tag)> {
         let mut pos = from;
         while let Some(off) = self.text[pos..].find('<') {
             let at = pos + off;
@@ -912,7 +920,7 @@ impl<'a> Glm47Scanner<'a> {
 
     /// Whether `tag` starts at `pos`: `Some(true)`, `Some(false)`, or `None` when the text
     /// ends inside a prefix of it while more may arrive.
-    fn tag_at(&self, pos: usize, tag: Tag) -> Option<bool> {
+    pub(crate) fn tag_at(&self, pos: usize, tag: Tag) -> Option<bool> {
         let rest = &self.text[pos..];
         let tag = tag.text(self.config);
         if rest.starts_with(tag) {
@@ -965,7 +973,7 @@ impl<'a> Glm47Scanner<'a> {
 
     /// The name between `<tool_call>` and the tag after it, which must be `<arg_key>` or
     /// `</tool_call>`. `Err(true)` when undecided, `Err(false)` when there is none.
-    fn call_name(&self, after_start: usize) -> Result<(&'a str, usize), bool> {
+    pub(crate) fn call_name(&self, after_start: usize) -> Result<(&'a str, usize), bool> {
         match self.next_tag(after_start) {
             Some((at, Tag::KeyStart | Tag::CallEnd)) => {
                 let name = self.text[after_start..at].trim();
@@ -1036,7 +1044,7 @@ impl<'a> Glm47Scanner<'a> {
 
     /// `<arg_key>KEY</arg_key>` at `pos`, optional whitespace, then `<arg_value>`: the key
     /// and where the value starts. `Err(true)` when undecided, `Err(false)` when malformed.
-    fn key_then_value(&self, tool: &str, pos: usize) -> Result<(&'a str, usize), bool> {
+    pub(crate) fn key_then_value(&self, tool: &str, pos: usize) -> Result<(&'a str, usize), bool> {
         let key_start = pos + self.config.arg_key_start.len();
         let key_end = match self.next_tag(key_start) {
             Some((at, Tag::KeyEnd)) => at,
@@ -1062,7 +1070,12 @@ impl<'a> Glm47Scanner<'a> {
 
     /// Where the value starting at `value_start` ends (the offset of its `</arg_value>`).
     /// `given` holds the keys of the call so far, this one included.
-    fn value_end(&self, tool: &str, given: &[&str], value_start: usize) -> Result<usize, bool> {
+    pub(crate) fn value_end(
+        &self,
+        tool: &str,
+        given: &[&str],
+        value_start: usize,
+    ) -> Result<usize, bool> {
         // First candidate of each class: strong and closed, weak and closed, strong, weak.
         let mut first: [Option<usize>; 4] = [None; 4];
         let mut balance = LiteralBalance::default();
@@ -1096,7 +1109,7 @@ impl<'a> Glm47Scanner<'a> {
     }
 
     /// What follows the `</arg_value>` at `at`.
-    fn continuation(&self, tool: &str, given: &[&str], at: usize) -> Continuation {
+    pub(crate) fn continuation(&self, tool: &str, given: &[&str], at: usize) -> Continuation {
         let pos = self.skip_ws(at + self.config.arg_value_end.len());
         if pos == self.text.len() {
             // Closed value, no `</tool_call>`: a truncated call, not a reading to prefer.

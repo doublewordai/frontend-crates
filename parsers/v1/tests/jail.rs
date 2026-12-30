@@ -3547,6 +3547,359 @@ mod parallel_jail_tests {
         assert_eq!(test_utils::reconstruct_content(&results), "");
     }
 
+    /// GLM-4.7 streams `{id, type, function.name}` as soon as `<tool_call>NAME<arg_key>`
+    /// closes and streams declared `string` arguments incrementally, instead of jailing
+    /// the entire tool-call body until EOF.
+    #[tokio::test]
+    async fn test_glm47_streams_name_and_string_args_before_eof() {
+        let tools = vec![dynamo_parsers::tool_calling::ToolDefinition {
+            name: "write_file".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "line": {"type": "integer"},
+                },
+                "required": ["path", "content"],
+            })),
+            strict: None,
+        }];
+
+        // Simulate realistic token-by-token generation for a direct tool call.
+        let tokens = [
+            "<tool_call>",
+            "write_file",
+            "<arg_key>",
+            "path",
+            "</arg_key>",
+            "<arg_value>",
+            "src/lib.rs",
+            "</arg_value>",
+            "<arg_key>",
+            "content",
+            "</arg_key>",
+            "<arg_value>",
+            "pub fn hello() -> &'static str {\n",
+            "    \"hello &amp; world\"\n",
+            "}\n",
+            "pub fn second() -> usize { 42 }\n",
+            "</arg_value>",
+            "</tool_call>",
+        ];
+
+        let mut chunks: Vec<_> = tokens
+            .iter()
+            .map(|t| test_utils::create_mock_response_chunk((*t).to_string(), 0))
+            .collect();
+        chunks.push(test_utils::create_final_response_chunk(0));
+
+        // Drive via a channel so we can verify chunks are emitted BEFORE later tokens arrive.
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let jail = JailedStream::builder()
+            .tool_call_parser("glm47")
+            .tool_definitions(tools)
+            .build();
+        let mut out_stream = Box::pin(jail.apply_with_finish_reason(rx));
+
+        let mut results = Vec::new();
+        let mut first_tool_call_token: Option<usize> = None;
+        let mut tool_call_emission_count = 0usize;
+
+        for (tok_idx, chunk) in chunks.into_iter().enumerate() {
+            tx.unbounded_send(chunk).unwrap();
+            while let Some(item) =
+                futures::future::poll_fn(|cx| match out_stream.as_mut().poll_next_unpin(cx) {
+                    std::task::Poll::Ready(val) => std::task::Poll::Ready(val),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                })
+                .await
+            {
+                let has_tc = item.data.as_ref().is_some_and(|d| {
+                    d.choices
+                        .iter()
+                        .any(|c| c.delta.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+                });
+                if has_tc {
+                    first_tool_call_token.get_or_insert(tok_idx);
+                    tool_call_emission_count += 1;
+                }
+                results.push(item);
+            }
+        }
+        drop(tx);
+        while let Some(item) = out_stream.next().await {
+            let has_tc = item.data.as_ref().is_some_and(|d| {
+                d.choices
+                    .iter()
+                    .any(|c| c.delta.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+            });
+            if has_tc {
+                tool_call_emission_count += 1;
+            }
+            results.push(item);
+        }
+
+        // First tool-call delta MUST arrive right at token index 2 (`<arg_key>`),
+        // NOT at EOF (token index 18)!
+        assert_eq!(
+            first_tool_call_token,
+            Some(2),
+            "first tool_call delta must emit on `<arg_key>` (token 2), not wait for EOF"
+        );
+        assert!(
+            tool_call_emission_count >= 5,
+            "expected incremental streaming across chunks, got only {tool_call_emission_count}"
+        );
+        assert_eq!(
+            streamed_calls(&results),
+            [(
+                "write_file".to_string(),
+                json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn hello() -> &'static str {\n    \"hello &amp; world\"\n}\npub fn second() -> usize { 42 }\n"
+                })
+            )]
+        );
+        assert_eq!(test_utils::reconstruct_content(&results), "");
+        let finish_reasons: Vec<_> = results
+            .iter()
+            .filter_map(|r| r.data.as_ref())
+            .flat_map(|d| d.choices.iter())
+            .filter_map(|c| c.finish_reason)
+            .collect();
+        assert_eq!(finish_reasons, vec![FinishReason::ToolCalls]);
+    }
+
+    /// Even when the first parameter is non-string (`array` / `integer`), GLM-4.7 still
+    /// emits the opening `{id, type, function.name, arguments: ""}` chunk immediately on
+    /// `<arg_key>` and delivers exact coerced JSON at completion without duplicating bytes.
+    #[tokio::test]
+    async fn test_glm47_non_string_first_param_still_emits_opener_immediately() {
+        let tools = vec![dynamo_parsers::tool_calling::ToolDefinition {
+            name: "edit_file".to_string(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "edits": {"type": "array"},
+                    "path": {"type": "string"},
+                }
+            })),
+            strict: None,
+        }];
+
+        let tokens = [
+            "<tool_call>",
+            "edit_file",
+            "<arg_key>",
+            "edits",
+            "</arg_key>",
+            "<arg_value>",
+            r#"[{"old":"a","new":"b"}]"#,
+            "</arg_value>",
+            "<arg_key>",
+            "path",
+            "</arg_key>",
+            "<arg_value>",
+            "src/app.tsx",
+            "</arg_value>",
+            "</tool_call>",
+        ];
+
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let jail = JailedStream::builder()
+            .tool_call_parser("glm47")
+            .tool_definitions(tools)
+            .build();
+        let mut out_stream = Box::pin(jail.apply_with_finish_reason(rx));
+
+        let mut results = Vec::new();
+        let mut first_tool_call_token: Option<usize> = None;
+
+        for (tok_idx, tok) in tokens.iter().enumerate() {
+            tx.unbounded_send(test_utils::create_mock_response_chunk(
+                (*tok).to_string(),
+                0,
+            ))
+            .unwrap();
+            while let Some(item) =
+                futures::future::poll_fn(|cx| match out_stream.as_mut().poll_next_unpin(cx) {
+                    std::task::Poll::Ready(val) => std::task::Poll::Ready(val),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                })
+                .await
+            {
+                let has_tc = item.data.as_ref().is_some_and(|d| {
+                    d.choices
+                        .iter()
+                        .any(|c| c.delta.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+                });
+                if has_tc {
+                    first_tool_call_token.get_or_insert(tok_idx);
+                }
+                results.push(item);
+            }
+        }
+        tx.unbounded_send(test_utils::create_final_response_chunk(0))
+            .unwrap();
+        drop(tx);
+        while let Some(item) = out_stream.next().await {
+            results.push(item);
+        }
+
+        assert_eq!(first_tool_call_token, Some(2));
+        assert_eq!(
+            streamed_calls(&results),
+            [(
+                "edit_file".to_string(),
+                json!({
+                    "edits": [{"old": "a", "new": "b"}],
+                    "path": "src/app.tsx"
+                })
+            )]
+        );
+    }
+
+    /// Parallel multi-call GLM-4.7 turn: Call 0 streams live, closes cleanly when Call 1
+    /// opens, and Call 1 streams live under a distinct index and id.
+    #[tokio::test]
+    async fn test_glm47_parallel_calls_stream_with_distinct_indices_and_ids() {
+        let tools = glm47_bash_tools();
+        let chunks = vec![
+            test_utils::create_mock_response_chunk("<tool_call>bash<arg_key>".to_string(), 0),
+            test_utils::create_mock_response_chunk(
+                "command</arg_key><arg_value>echo first command here".to_string(),
+                0,
+            ),
+            test_utils::create_mock_response_chunk("</arg_value></tool_call>".to_string(), 0),
+            test_utils::create_mock_response_chunk("<tool_call>bash<arg_key>".to_string(), 0),
+            test_utils::create_mock_response_chunk(
+                "command</arg_key><arg_value>echo second command here</arg_value></tool_call>"
+                    .to_string(),
+                0,
+            ),
+            test_utils::create_final_response_chunk(0),
+        ];
+
+        let results: Vec<_> = JailedStream::builder()
+            .tool_call_parser("glm47")
+            .tool_definitions(tools)
+            .build()
+            .apply_with_finish_reason(stream::iter(chunks))
+            .collect()
+            .await;
+
+        let mut ids_by_index: std::collections::BTreeMap<u32, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for r in &results {
+            if let Some(d) = &r.data {
+                for c in &d.choices {
+                    if let Some(tcs) = &c.delta.tool_calls {
+                        for tc in tcs {
+                            if let Some(id) = &tc.id {
+                                ids_by_index.entry(tc.index).or_default().push(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(ids_by_index.len(), 2);
+        assert_eq!(
+            ids_by_index[&0].len(),
+            1,
+            "call 0 must emit id exactly once"
+        );
+        assert_eq!(
+            ids_by_index[&1].len(),
+            1,
+            "call 1 must emit id exactly once"
+        );
+        assert_ne!(ids_by_index[&0][0], ids_by_index[&1][0]);
+        assert_eq!(
+            streamed_calls(&results),
+            [
+                (
+                    "bash".to_string(),
+                    json!({"command": "echo first command here"})
+                ),
+                (
+                    "bash".to_string(),
+                    json!({"command": "echo second command here"})
+                ),
+            ]
+        );
+    }
+
+    /// Zero-arg call streams `{}` immediately and does not duplicate or lose `FinishReason::ToolCalls`.
+    #[tokio::test]
+    async fn test_glm47_zero_arg_call_streams_immediately_without_duplication() {
+        let tools = vec![dynamo_parsers::tool_calling::ToolDefinition {
+            name: "get_time".to_string(),
+            parameters: Some(json!({"type": "object", "properties": {}})),
+            strict: None,
+        }];
+        let chunks = vec![
+            test_utils::create_mock_response_chunk(
+                "<tool_call>get_time</tool_call>".to_string(),
+                0,
+            ),
+            test_utils::create_final_response_chunk(0),
+        ];
+        let results: Vec<_> = JailedStream::builder()
+            .tool_call_parser("glm47")
+            .tool_definitions(tools)
+            .build()
+            .apply_with_finish_reason(stream::iter(chunks))
+            .collect()
+            .await;
+
+        assert_eq!(
+            streamed_calls(&results),
+            [("get_time".to_string(), json!({}))]
+        );
+        let finish_reasons: Vec<_> = results
+            .iter()
+            .filter_map(|r| r.data.as_ref())
+            .flat_map(|d| d.choices.iter())
+            .filter_map(|c| c.finish_reason)
+            .collect();
+        assert_eq!(finish_reasons, vec![FinishReason::ToolCalls]);
+    }
+
+    /// Truncated call with `FinishReason::Length` preserves `Length` (not `ToolCalls`)
+    /// and never leaks raw XML markup into `content`.
+    #[tokio::test]
+    async fn test_glm47_truncated_streamed_call_preserves_length_and_never_leaks_markup() {
+        let tools = glm47_bash_tools();
+        let chunks = vec![
+            test_utils::create_mock_response_chunk(
+                "<tool_call>bash<arg_key>command</arg_key><arg_value>echo hello world from truncated".to_string(),
+                0,
+            ),
+            test_utils::with_finish_reason(
+                test_utils::create_final_response_chunk(0),
+                FinishReason::Length,
+            ),
+        ];
+        let results: Vec<_> = JailedStream::builder()
+            .tool_call_parser("glm47")
+            .tool_definitions(tools)
+            .build()
+            .apply_with_finish_reason(stream::iter(chunks))
+            .collect()
+            .await;
+
+        assert_eq!(test_utils::reconstruct_content(&results), "");
+        let finish_reasons: Vec<_> = results
+            .iter()
+            .filter_map(|r| r.data.as_ref())
+            .flat_map(|d| d.choices.iter())
+            .filter_map(|c| c.finish_reason)
+            .collect();
+        assert_eq!(finish_reasons, vec![FinishReason::Length]);
+    }
+
     // =============================================================================
     // 2. PARALLEL TOOL CALLS ACROSS MULTIPLE CHUNKS (STREAMING)
     // =============================================================================
