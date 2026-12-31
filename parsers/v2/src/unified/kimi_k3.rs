@@ -164,6 +164,7 @@ struct ActiveCall {
     name: String,
     id: String,
     return_mode: Mode,
+    emitted_tool_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1083,7 +1084,10 @@ impl KimiK3Native {
                 self.mode = Mode::Tools;
                 true
             }
-            CallBoundary::Pending if !flush => false,
+            CallBoundary::Pending if !flush => {
+                self.maybe_emit_call_opener(output);
+                false
+            }
             CallBoundary::Pending | CallBoundary::Malformed => {
                 tracing::warn!(
                     why = "kimi_k3_incomplete_call",
@@ -1111,6 +1115,37 @@ impl KimiK3Native {
         self.finish_call(arguments, output);
     }
 
+    fn maybe_emit_call_opener(&mut self, output: &mut UnifiedParserOutput) {
+        let Some(header_len) = self.call_boundary.header_len else {
+            return;
+        };
+        let Some(call) = self.active_call.as_mut() else {
+            return;
+        };
+        if call.emitted_tool_index.is_some() || call.name.is_empty() {
+            return;
+        }
+        let Some(body) = self.buffer.get(header_len..) else {
+            return;
+        };
+        let trimmed = body.trim_start();
+        let valid_body_start =
+            ARG_OPEN.prefix_len(trimmed).is_some() || CALL_CLOSE.prefix_len(trimmed).is_some();
+        if !valid_body_start {
+            return;
+        }
+        let tool_index = self.next_tool_index;
+        self.next_tool_index += 1;
+        self.call_ids.push(call.id.clone());
+        call.emitted_tool_index = Some(tool_index);
+        output.push_call(ToolCallDelta {
+            tool_index,
+            name: Some(call.name.clone()),
+            arguments: String::new(),
+            complete: false,
+        });
+    }
+
     fn finish_call(&mut self, arguments: Option<String>, output: &mut UnifiedParserOutput) {
         let Some(call) = self.active_call.take() else {
             self.mode = Mode::Tools;
@@ -1132,15 +1167,24 @@ impl KimiK3Native {
             return;
         };
 
-        let tool_index = self.next_tool_index;
-        self.next_tool_index += 1;
-        self.call_ids.push(call.id);
-        output.push_call(ToolCallDelta {
-            tool_index,
-            name: Some(call.name),
-            arguments,
-            complete: true,
-        });
+        if let Some(tool_index) = call.emitted_tool_index {
+            output.push_call(ToolCallDelta {
+                tool_index,
+                name: None,
+                arguments,
+                complete: true,
+            });
+        } else {
+            let tool_index = self.next_tool_index;
+            self.next_tool_index += 1;
+            self.call_ids.push(call.id);
+            output.push_call(ToolCallDelta {
+                tool_index,
+                name: Some(call.name),
+                arguments,
+                complete: true,
+            });
+        }
     }
 
     fn consume_call_open(
@@ -1198,6 +1242,7 @@ impl KimiK3Native {
             name,
             id,
             return_mode,
+            emitted_tool_index: None,
         });
         self.call_boundary.begin(header_end + sep_len, self.mode);
         true
@@ -2010,7 +2055,7 @@ mod tests {
     use crate::tool_calling::traits::ToolParser;
     use crate::unified::{
         InvalidGuidedPayloadPolicy, UnifiedEvent, UnifiedParserExt, UnifiedParserInit,
-        UnifiedToolOutputMode, assemble,
+        UnifiedToolOutputMode, assemble, tool_arguments_raw,
     };
 
     const SEP: &str = "<|sep|>";
@@ -2353,13 +2398,23 @@ mod tests {
                 events.extend(parser.push(&input[split..]).unwrap());
                 events.extend(parser.finish().unwrap().events);
                 assert_eq!(
-                    events,
-                    vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
-                        tool_index: 0,
-                        name: Some("good".into()),
-                        arguments: r#"{"x":7}"#.into(),
-                        complete: true,
-                    })],
+                    assemble(&events),
+                    vec![UnifiedEvent::ToolCall {
+                        name: "good".into(),
+                        arguments: serde_json::json!({"x": 7}),
+                    }],
+                    "raw JSON {raw:?}, split at byte {split}"
+                );
+                assert!(
+                    events.iter().all(|event| matches!(
+                        event,
+                        crate::UnifiedParserEvent::ToolCall(delta) if delta.tool_index == 0
+                    )),
+                    "raw JSON {raw:?}, split at byte {split}: unexpected events {events:?}"
+                );
+                assert_eq!(
+                    tool_arguments_raw(&events).get(&0).map(String::as_str),
+                    Some(r#"{"x":7}"#),
                     "raw JSON {raw:?}, split at byte {split}"
                 );
                 assert_uuid_id(parser.tool_call_id(0));
@@ -3040,7 +3095,7 @@ mod tests {
     }
 
     #[test]
-    fn native_stream_commits_name_arguments_index_and_id_together() {
+    fn native_stream_commits_opener_on_first_argument_and_arguments_on_close() {
         let header = format!(
             "{}{OPEN}call tool=\"echo\" index=\"1\"{SEP}",
             TOOLS_OPEN.canonical
@@ -3049,18 +3104,89 @@ mod tests {
         assert!(parser.push(&header).unwrap().is_empty());
         assert_eq!(parser.tool_call_id(0), None);
         let body = arg("value", "string", "Zürich");
-        assert!(parser.push(&body).unwrap().is_empty());
+        assert_eq!(
+            parser.push(&body).unwrap(),
+            vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
+                tool_index: 0,
+                name: Some("echo".into()),
+                arguments: String::new(),
+                complete: false,
+            })]
+        );
+        let opened_id = parser.tool_call_id(0).unwrap().to_string();
+        assert_uuid_id(Some(&opened_id));
         assert!(parser.push(CALL_CLOSE.canonical).unwrap().is_empty());
         assert_eq!(
             parser.push(TOOLS_CLOSE.canonical).unwrap(),
             vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
                 tool_index: 0,
-                name: Some("echo".into()),
+                name: None,
                 arguments: r#"{"value":"Zürich"}"#.into(),
                 complete: true,
             })]
         );
-        assert_uuid_id(parser.tool_call_id(0));
+        assert_eq!(parser.tool_call_id(0), Some(opened_id.as_str()));
+        assert_eq!(parser.tool_call_id(1), None);
+    }
+
+    #[test]
+    fn native_stream_commits_zero_arg_and_multi_call_openers_incrementally() {
+        let mut parser = kimi_k3_unified(&[]);
+        let call0_header = format!(
+            "{}{OPEN}call tool=\"ping\" index=\"1\"{SEP}",
+            TOOLS_OPEN.canonical
+        );
+        assert!(parser.push(&call0_header).unwrap().is_empty());
+        assert_eq!(
+            parser.push(CALL_CLOSE.canonical).unwrap(),
+            vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
+                tool_index: 0,
+                name: Some("ping".into()),
+                arguments: String::new(),
+                complete: false,
+            })]
+        );
+        let id0 = parser.tool_call_id(0).unwrap().to_string();
+        assert_uuid_id(Some(&id0));
+
+        let call1_open = format!(
+            "{OPEN}call tool=\"lookup\" index=\"2\"{SEP}{OPEN} argument key=\"q\" type=\"string\"{SEP}"
+        );
+        assert_eq!(
+            parser.push(&call1_open).unwrap(),
+            vec![
+                crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
+                    tool_index: 0,
+                    name: None,
+                    arguments: "{}".into(),
+                    complete: true,
+                }),
+                crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
+                    tool_index: 1,
+                    name: Some("lookup".into()),
+                    arguments: String::new(),
+                    complete: false,
+                }),
+            ]
+        );
+        let id1 = parser.tool_call_id(1).unwrap().to_string();
+        assert_uuid_id(Some(&id1));
+        assert_ne!(id0, id1);
+
+        let rest = format!(
+            "rust{CLOSE} argument {SEP}{}{}",
+            CALL_CLOSE.canonical, TOOLS_CLOSE.canonical
+        );
+        assert_eq!(
+            parser.push(&rest).unwrap(),
+            vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
+                tool_index: 1,
+                name: None,
+                arguments: r#"{"q":"rust"}"#.into(),
+                complete: true,
+            })]
+        );
+        assert!(parser.finish().unwrap().events.is_empty());
     }
 
     #[test]
@@ -3293,13 +3419,23 @@ mod tests {
             events.extend(parser.push(&input[split..]).unwrap());
             events.extend(parser.finish().unwrap().events);
             assert_eq!(
-                events,
-                vec![crate::UnifiedParserEvent::ToolCall(ToolCallDelta {
-                    tool_index: 0,
-                    name: Some("good".into()),
-                    arguments: r#"{"x":7}"#.into(),
-                    complete: true,
-                })],
+                assemble(&events),
+                vec![UnifiedEvent::ToolCall {
+                    name: "good".into(),
+                    arguments: serde_json::json!({"x": 7}),
+                }],
+                "split at byte {split}"
+            );
+            assert!(
+                events.iter().all(|event| matches!(
+                    event,
+                    crate::UnifiedParserEvent::ToolCall(delta) if delta.tool_index == 0
+                )),
+                "split at byte {split}: unexpected events {events:?}"
+            );
+            assert_eq!(
+                tool_arguments_raw(&events).get(&0).map(String::as_str),
+                Some(r#"{"x":7}"#),
                 "split at byte {split}"
             );
             assert_uuid_id(parser.tool_call_id(0));
