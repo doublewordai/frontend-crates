@@ -31,15 +31,15 @@ struct ProbeTokens {
     unk: Option<String>,
 }
 
-/// Unlike [`render_default_probe`], surfaces the error: a template's
-/// `raise_exception` is the signal that it rejects this message shape.
-fn probe_template_raises(
+/// Renders `template_name` with the given probe messages, returning `None` if
+/// the template is not registered, or the minijinja render result otherwise.
+fn probe_render(
     env: &Environment,
     template_name: &str,
     messages: serde_json::Value,
     tools: &Option<serde_json::Value>,
     tok: &ProbeTokens,
-) -> bool {
+) -> Option<Result<String, minijinja::Error>> {
     let ctx = context! {
         messages => messages,
         add_generation_prompt => false,
@@ -48,57 +48,89 @@ fn probe_template_raises(
         eos_token => tok.eos,
         unk_token => tok.unk,
     };
-    match env.get_template(template_name) {
-        Ok(t) => t.render(&ctx).is_err(),
-        Err(_) => false,
-    }
+    env.get_template(template_name).ok().map(|t| t.render(&ctx))
 }
 
-/// Detects which message shapes agent clients send that this template rejects,
-/// so `render` applies only the rewrites this template needs.
+/// Detects which message shapes agent clients send that this template rejects
+/// (by raising) or silently drops (such as Qwen3-VL templates that only render
+/// `messages[0]` when `role == 'system'` and ignore every subsequent system
+/// message), so `render` applies only the rewrites this template needs.
 ///
-/// The non-leading `system` restriction takes two probes because strict families
-/// disagree on where they enforce it: Gemma-3 accepts `[system, user, system]`
-/// but rejects the same turn after an assistant reply.
+/// The non-leading `system` restriction takes three probes because strict
+/// families disagree on where they enforce it: some drop consecutive leading
+/// system turns, Gemma-3 accepts `[system, user, system]` but rejects the same
+/// turn after an assistant reply, and others raise on any `loop.index0 > 0`.
 fn detect_system_normalization(
     env: &Environment,
     template_name: &str,
     tools: &Option<serde_json::Value>,
     tok: &ProbeTokens,
+    requires_content_arrays: bool,
 ) -> SystemNormalization {
-    let sys = |c: &str| json!({"role": "system", "content": c});
-    let usr = |c: &str| json!({"role": "user", "content": c});
-    let asst = |c: &str| json!({"role": "assistant", "content": c});
+    const SYS0: &str = "__dyn_probe_sys_0__";
+    const SYS1: &str = "__dyn_probe_sys_1__";
+    const USR0: &str = "__dyn_probe_usr_0__";
+    const USR1: &str = "__dyn_probe_usr_1__";
+    const ASST0: &str = "__dyn_probe_asst_0__";
+
+    let msg = |role: &str, c: &str| {
+        if requires_content_arrays {
+            json!({"role": role, "content": [{"type": "text", "text": c}]})
+        } else {
+            json!({"role": role, "content": c})
+        }
+    };
+    let sys = |c: &str| msg("system", c);
+    let usr = |c: &str| msg("user", c);
+    let asst = |c: &str| msg("assistant", c);
 
     // A template that can't render even this isn't rejecting shape, it's broken.
-    let baseline_ok =
-        !probe_template_raises(env, template_name, json!([sys("s"), usr("u")]), tools, tok);
-    if !baseline_ok {
+    let Some(Ok(baseline_out)) = probe_render(
+        env,
+        template_name,
+        json!([sys(SYS0), usr(USR0)]),
+        tools,
+        tok,
+    ) else {
         return SystemNormalization::default();
-    }
-    let nonleading_system = probe_template_raises(
-        env,
-        template_name,
-        json!([sys("s0"), usr("u"), sys("s1")]),
-        tools,
-        tok,
-    );
-    let mid_after_assistant = probe_template_raises(
-        env,
-        template_name,
-        json!([sys("s0"), usr("u"), asst("a"), sys("s1"), usr("u2")]),
-        tools,
-        tok,
-    );
-    let consecutive_users = probe_template_raises(
-        env,
-        template_name,
-        json!([sys("s"), usr("u0"), usr("u1")]),
-        tools,
-        tok,
+    };
+    // Only flag silent drops if the template actually renders a leading system
+    // message in the baseline probe; otherwise a template that ignores system
+    // roles altogether would falsely trigger normalization.
+    let baseline_renders_system = baseline_out.contains(SYS0);
+
+    let rejects_or_drops_sys1 = |messages: serde_json::Value| -> bool {
+        match probe_render(env, template_name, messages, tools, tok) {
+            Some(Err(_)) => true,
+            Some(Ok(out)) => baseline_renders_system && !out.contains(SYS1),
+            None => false,
+        }
+    };
+
+    let consecutive_leading_systems =
+        rejects_or_drops_sys1(json!([sys(SYS0), sys(SYS1), usr(USR0)]));
+    let nonleading_system = rejects_or_drops_sys1(json!([sys(SYS0), usr(USR0), sys(SYS1)]));
+    let mid_after_assistant = rejects_or_drops_sys1(json!([
+        sys(SYS0),
+        usr(USR0),
+        asst(ASST0),
+        sys(SYS1),
+        usr(USR1)
+    ]));
+    let consecutive_users = matches!(
+        probe_render(
+            env,
+            template_name,
+            json!([sys(SYS0), usr(USR0), usr(USR1)]),
+            tools,
+            tok,
+        ),
+        Some(Err(_))
     );
     SystemNormalization {
-        demote_nonleading_system: nonleading_system || mid_after_assistant,
+        demote_nonleading_system: consecutive_leading_systems
+            || nonleading_system
+            || mid_after_assistant,
         coalesce_consecutive_users: consecutive_users,
     }
 }
@@ -585,10 +617,20 @@ impl HfTokenizerConfigJsonFormatter {
                 "parameters": {"type": "object", "properties": {}}
             }
         }]));
-        let default_system_normalization =
-            detect_system_normalization(&env, "default", &default_probe_tools, &probe_tokens);
-        let tool_use_system_normalization =
-            detect_system_normalization(&env, "tool_use", &tool_use_probe_tools, &probe_tokens);
+        let default_system_normalization = detect_system_normalization(
+            &env,
+            "default",
+            &default_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+        );
+        let tool_use_system_normalization = detect_system_normalization(
+            &env,
+            "tool_use",
+            &tool_use_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+        );
 
         Ok(HfTokenizerConfigJsonFormatter {
             env,
