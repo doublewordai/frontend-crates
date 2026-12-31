@@ -1,19 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native Rust prompt formatter for `zai-org/GLM-5.4` (`model_type: glm_loop`).
+//! Native Rust prompt formatter for `zai-org/GLM-5.4` (`model_type: glm_loop`)
+//! and `zai-org/GLM-5.3` (`model_type: glm_moe_dsa`).
 //!
-//! GLM-5.4 ships a 10.9 KB Jinja chat template (`chat_template.jinja`) with nested
-//! tool-result validation and reordering loops (`has_dup_tool_result_id`,
-//! `tc_id_exists`, and per-tool-call scans). Running that template through
-//! MiniJinja — plus `NormalizedArgsRequest` and `HfTokenizerConfigJsonFormatter`'s
-//! multi-pass `serde_json::Value <-> minijinja::Value` conversions — takes
-//! 12–48 ms on 100k–736k token conversations.
+//! GLM-5.4 and GLM-5.3 ship ~10.6–10.9 KB Jinja chat templates
+//! (`chat_template.jinja`) with tool-result validation and reordering loops.
+//! Running those templates through MiniJinja — plus `NormalizedArgsRequest` and
+//! `HfTokenizerConfigJsonFormatter`'s multi-pass `serde_json::Value <->
+//! minijinja::Value` conversions — takes 4–48 ms on 100k–736k token
+//! conversations.
 //!
 //! This module implements a byte-for-byte identical native Rust formatter that
 //! activates only on an exact match against the verified GLM-5.4
 //! `chat_template.jinja` bytes (SHA-256
-//! `46b2e2137e2759355b3e0e3e90cf4bd172b568437a75588af5c457cc8c095b2e`). When
+//! `46b2e2137e2759355b3e0e3e90cf4bd172b568437a75588af5c457cc8c095b2e`) or the
+//! verified GLM-5.3 `chat_template.jinja` bytes (SHA-256
+//! `0e2b6268ac54f04d2bc1157e8cfb896cb66f25c0b5e319ea12e56014c3914f24`). When
 //! [`OAIChatLikeRequest::typed_messages`] is available, it renders directly from
 //! the typed message slice into a single pre-sized `String` in O(N) time with
 //! zero intermediate JSON/MiniJinja conversation trees.
@@ -48,6 +51,10 @@ use crate::{
 /// (10,954 bytes, SHA-256 `46b2e2137e2759355b3e0e3e90cf4bd172b568437a75588af5c457cc8c095b2e`).
 pub const GLM54_CHAT_TEMPLATE: &str = include_str!("glm54_chat_template.jinja");
 
+/// Exact verified `chat_template.jinja` shipped by `RedHatAI/GLM-5.3-NVFP4`
+/// (10,614 bytes, SHA-256 `0e2b6268ac54f04d2bc1157e8cfb896cb66f25c0b5e319ea12e56014c3914f24`).
+pub const GLM53_CHAT_TEMPLATE: &str = include_str!("glm53_chat_template.jinja");
+
 const PREFIX_BOS: &str = "[gMASK]<sop>";
 const PREFIX_REASONING_EFFORT: &str = "<|system|>Reasoning Effort: ";
 const SYSTEM_TAG: &str = "<|system|>";
@@ -68,6 +75,41 @@ const IMAGE_PLACEHOLDER: &str = "<|begin_of_image|><|image|><|end_of_image|>";
 const VIDEO_PLACEHOLDER: &str = "<|begin_of_video|><|video|><|end_of_video|>";
 const AUDIO_PLACEHOLDER: &str = "<|begin_of_audio|><|end_of_audio|>";
 
+const IMAGE_REMINDER: &str = "<reminder>You are unable to process this image because you don't have multi-modal input ability. Try different methods.</reminder>";
+const VIDEO_REMINDER: &str = "<reminder>You are unable to process this video because you don't have multi-modal input ability. Try different methods.</reminder>";
+const AUDIO_REMINDER: &str = "<reminder>You are unable to process this audio because you don't have multi-modal input ability. Try different methods.</reminder>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaPlaceholderMode {
+    /// GLM-5.4 multimodal tokens (`<|begin_of_image|>...`).
+    MultimodalTokens,
+    /// GLM-5.3 text-only reminder (`<reminder>You are unable to process this ...`).
+    TextOnlyReminder,
+}
+
+impl MediaPlaceholderMode {
+    fn image(self) -> &'static str {
+        match self {
+            Self::MultimodalTokens => IMAGE_PLACEHOLDER,
+            Self::TextOnlyReminder => IMAGE_REMINDER,
+        }
+    }
+
+    fn video(self) -> &'static str {
+        match self {
+            Self::MultimodalTokens => VIDEO_PLACEHOLDER,
+            Self::TextOnlyReminder => VIDEO_REMINDER,
+        }
+    }
+
+    fn audio(self) -> &'static str {
+        match self {
+            Self::MultimodalTokens => AUDIO_PLACEHOLDER,
+            Self::TextOnlyReminder => AUDIO_REMINDER,
+        }
+    }
+}
+
 const TOOLS_HEADER: &str = "<|system|>\n\
 # Tools\n\
 \n\
@@ -81,10 +123,11 @@ const TOOLS_FOOTER: &str = "</tools>\n\
 For each function call, output the function name and arguments within the following XML format:\n\
 <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
 
-/// Native Rust formatter for `zai-org/GLM-5.4`.
+/// Native Rust formatter for `zai-org/GLM-5.4` and `zai-org/GLM-5.3`.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm54Formatter {
     exclude_tools_when_tool_choice_none: bool,
+    media_mode: MediaPlaceholderMode,
 }
 
 impl Default for Glm54Formatter {
@@ -97,13 +140,28 @@ impl Glm54Formatter {
     pub fn new(exclude_tools_when_tool_choice_none: bool) -> Self {
         Self {
             exclude_tools_when_tool_choice_none,
+            media_mode: MediaPlaceholderMode::MultimodalTokens,
+        }
+    }
+
+    pub fn new_glm53(exclude_tools_when_tool_choice_none: bool) -> Self {
+        Self {
+            exclude_tools_when_tool_choice_none,
+            media_mode: MediaPlaceholderMode::TextOnlyReminder,
+        }
+    }
+
+    pub(crate) fn variant_name(&self) -> &'static str {
+        match self.media_mode {
+            MediaPlaceholderMode::MultimodalTokens => "GLM-5.4",
+            MediaPlaceholderMode::TextOnlyReminder => "GLM-5.3",
         }
     }
 }
 
 /// Return [`Glm54Formatter`] when `config.chat_template` matches the exact
-/// verified GLM-5.4 `chat_template.jinja` bytes. Any modified or custom
-/// `--chat-template` falls back to MiniJinja.
+/// verified GLM-5.4 or GLM-5.3 `chat_template.jinja` bytes. Any modified or
+/// custom `--chat-template` falls back to MiniJinja.
 pub(crate) fn try_from_chat_template(
     config: &ChatTemplate,
     exclude_tools_when_tool_choice_none: bool,
@@ -112,6 +170,9 @@ pub(crate) fn try_from_chat_template(
         Some(ChatTemplateValue(Either::Left(src))) if src == GLM54_CHAT_TEMPLATE => {
             Some(Glm54Formatter::new(exclude_tools_when_tool_choice_none))
         }
+        Some(ChatTemplateValue(Either::Left(src))) if src == GLM53_CHAT_TEMPLATE => Some(
+            Glm54Formatter::new_glm53(exclude_tools_when_tool_choice_none),
+        ),
         _ => None,
     }
 }
@@ -229,12 +290,13 @@ impl OAIPromptFormatter for Glm54Formatter {
                 effective_effort,
                 clear_thinking,
                 add_generation_prompt,
+                self.media_mode,
             );
         }
 
         let messages_canonical = req.messages();
         let messages_json = serde_json::to_value(&messages_canonical)
-            .context("failed to serialize messages for GLM-5.4 formatter")?;
+            .context("failed to serialize messages for GLM-5.x formatter")?;
 
         render_json_messages(
             &messages_json,
@@ -242,6 +304,7 @@ impl OAIPromptFormatter for Glm54Formatter {
             effective_effort,
             clear_thinking,
             add_generation_prompt,
+            self.media_mode,
         )
     }
 }
@@ -256,6 +319,7 @@ fn render_typed_messages(
     effective_effort: &str,
     clear_thinking: bool,
     add_generation_prompt: bool,
+    media_mode: MediaPlaceholderMode,
 ) -> Result<String> {
     // Single pre-scan: validate unsupported fields, find last_user_index, and
     // compute an accurate capacity estimate so `out` allocates once.
@@ -278,7 +342,7 @@ fn render_typed_messages(
             }
             ChatCompletionRequestMessage::User(u) => {
                 last_user_index = idx as isize;
-                estimated_cap += USER_TAG.len() + estimate_user_content_len(&u.content);
+                estimated_cap += USER_TAG.len() + estimate_user_content_len(&u.content, media_mode);
             }
             ChatCompletionRequestMessage::Assistant(a) => {
                 if a.partial == Some(true) {
@@ -308,7 +372,7 @@ fn render_typed_messages(
                 estimated_cap += OBSERVATION_TAG.len()
                     + TOOL_RESPONSE_OPEN.len()
                     + TOOL_RESPONSE_CLOSE.len()
-                    + estimate_tool_content_len(&t.content);
+                    + estimate_tool_content_len(&t.content, media_mode);
             }
             ChatCompletionRequestMessage::Developer(_)
             | ChatCompletionRequestMessage::Function(_) => {}
@@ -328,7 +392,7 @@ fn render_typed_messages(
         match &messages[i] {
             ChatCompletionRequestMessage::User(u) => {
                 out.push_str(USER_TAG);
-                write_typed_user_content(&mut out, &u.content);
+                write_typed_user_content(&mut out, &u.content, media_mode);
                 i += 1;
             }
             ChatCompletionRequestMessage::Assistant(a) => {
@@ -372,13 +436,13 @@ fn render_typed_messages(
                 {
                     for idx in sorted_indices {
                         if let ChatCompletionRequestMessage::Tool(t) = &messages[idx] {
-                            write_typed_tool_response(&mut out, t);
+                            write_typed_tool_response(&mut out, t, media_mode);
                         }
                     }
                 } else {
                     for msg in &messages[block_start..=block_end] {
                         if let ChatCompletionRequestMessage::Tool(t) = msg {
-                            write_typed_tool_response(&mut out, t);
+                            write_typed_tool_response(&mut out, t, media_mode);
                         }
                     }
                 }
@@ -417,18 +481,25 @@ fn estimate_system_content_len(content: &ChatCompletionRequestSystemMessageConte
     }
 }
 
-fn estimate_user_content_len(content: &ChatCompletionRequestUserMessageContent) -> usize {
+fn estimate_user_content_len(
+    content: &ChatCompletionRequestUserMessageContent,
+    media_mode: MediaPlaceholderMode,
+) -> usize {
     match content {
         ChatCompletionRequestUserMessageContent::Text(s) => s.len(),
         ChatCompletionRequestUserMessageContent::Array(parts) => parts
             .iter()
             .map(|p| match p {
                 ChatCompletionRequestUserMessageContentPart::Text(t) => t.text.len() + 1,
-                ChatCompletionRequestUserMessageContentPart::ImageUrl(_) => IMAGE_PLACEHOLDER.len(),
-                ChatCompletionRequestUserMessageContentPart::VideoUrl(_) => VIDEO_PLACEHOLDER.len(),
+                ChatCompletionRequestUserMessageContentPart::ImageUrl(_) => {
+                    media_mode.image().len()
+                }
+                ChatCompletionRequestUserMessageContentPart::VideoUrl(_) => {
+                    media_mode.video().len()
+                }
                 ChatCompletionRequestUserMessageContentPart::AudioUrl(_)
                 | ChatCompletionRequestUserMessageContentPart::InputAudio(_) => {
-                    AUDIO_PLACEHOLDER.len()
+                    media_mode.audio().len()
                 }
             })
             .sum(),
@@ -448,16 +519,25 @@ fn estimate_assistant_content_len(content: &ChatCompletionRequestAssistantMessag
     }
 }
 
-fn estimate_tool_content_len(content: &ChatCompletionRequestToolMessageContent) -> usize {
+fn estimate_tool_content_len(
+    content: &ChatCompletionRequestToolMessageContent,
+    media_mode: MediaPlaceholderMode,
+) -> usize {
     match content {
         ChatCompletionRequestToolMessageContent::Text(s) => s.len(),
         ChatCompletionRequestToolMessageContent::Array(parts) => parts
             .iter()
             .map(|p| match p {
                 ChatCompletionRequestToolMessageContentPart::Text(t) => t.text.len() + 1,
-                ChatCompletionRequestToolMessageContentPart::ImageUrl(_) => IMAGE_PLACEHOLDER.len(),
-                ChatCompletionRequestToolMessageContentPart::VideoUrl(_) => VIDEO_PLACEHOLDER.len(),
-                ChatCompletionRequestToolMessageContentPart::AudioUrl(_) => AUDIO_PLACEHOLDER.len(),
+                ChatCompletionRequestToolMessageContentPart::ImageUrl(_) => {
+                    media_mode.image().len()
+                }
+                ChatCompletionRequestToolMessageContentPart::VideoUrl(_) => {
+                    media_mode.video().len()
+                }
+                ChatCompletionRequestToolMessageContentPart::AudioUrl(_) => {
+                    media_mode.audio().len()
+                }
             })
             .sum(),
     }
@@ -486,7 +566,11 @@ fn write_typed_system_content(
     }
 }
 
-fn write_typed_user_content(out: &mut String, content: &ChatCompletionRequestUserMessageContent) {
+fn write_typed_user_content(
+    out: &mut String,
+    content: &ChatCompletionRequestUserMessageContent,
+    media_mode: MediaPlaceholderMode,
+) {
     match content {
         ChatCompletionRequestUserMessageContent::Text(s) => out.push_str(s),
         ChatCompletionRequestUserMessageContent::Array(parts) => {
@@ -510,14 +594,14 @@ fn write_typed_user_content(out: &mut String, content: &ChatCompletionRequestUse
                             out.push_str(&t.text);
                         }
                         ChatCompletionRequestUserMessageContentPart::ImageUrl(_) => {
-                            out.push_str(IMAGE_PLACEHOLDER);
+                            out.push_str(media_mode.image());
                         }
                         ChatCompletionRequestUserMessageContentPart::VideoUrl(_) => {
-                            out.push_str(VIDEO_PLACEHOLDER);
+                            out.push_str(media_mode.video());
                         }
                         ChatCompletionRequestUserMessageContentPart::AudioUrl(_)
                         | ChatCompletionRequestUserMessageContentPart::InputAudio(_) => {
-                            out.push_str(AUDIO_PLACEHOLDER);
+                            out.push_str(media_mode.audio());
                         }
                     }
                 }
@@ -526,7 +610,11 @@ fn write_typed_user_content(out: &mut String, content: &ChatCompletionRequestUse
     }
 }
 
-fn write_typed_tool_response(out: &mut String, msg: &ChatCompletionRequestToolMessage) {
+fn write_typed_tool_response(
+    out: &mut String,
+    msg: &ChatCompletionRequestToolMessage,
+    media_mode: MediaPlaceholderMode,
+) {
     out.push_str(TOOL_RESPONSE_OPEN);
     match &msg.content {
         ChatCompletionRequestToolMessageContent::Text(s) => out.push_str(s),
@@ -551,13 +639,13 @@ fn write_typed_tool_response(out: &mut String, msg: &ChatCompletionRequestToolMe
                             out.push_str(&t.text);
                         }
                         ChatCompletionRequestToolMessageContentPart::ImageUrl(_) => {
-                            out.push_str(IMAGE_PLACEHOLDER);
+                            out.push_str(media_mode.image());
                         }
                         ChatCompletionRequestToolMessageContentPart::VideoUrl(_) => {
-                            out.push_str(VIDEO_PLACEHOLDER);
+                            out.push_str(media_mode.video());
                         }
                         ChatCompletionRequestToolMessageContentPart::AudioUrl(_) => {
-                            out.push_str(AUDIO_PLACEHOLDER);
+                            out.push_str(media_mode.audio());
                         }
                     }
                 }
@@ -1039,6 +1127,7 @@ fn render_json_messages(
     effective_effort: &str,
     clear_thinking: bool,
     add_generation_prompt: bool,
+    media_mode: MediaPlaceholderMode,
 ) -> Result<String> {
     reject_unsupported_partial_assistant(messages_value)?;
     reject_unsupported_message_tools(messages_value, &[])?;
@@ -1066,7 +1155,7 @@ fn render_json_messages(
             "user" => {
                 out.push_str(USER_TAG);
                 if let Some(content) = m.get("content") {
-                    write_json_visible_text(&mut out, content, true);
+                    write_json_visible_text(&mut out, content, true, media_mode);
                 }
                 i += 1;
             }
@@ -1078,6 +1167,7 @@ fn render_json_messages(
                     i,
                     last_user_index,
                     clear_thinking,
+                    media_mode,
                 )?;
                 i += 1;
             }
@@ -1121,16 +1211,23 @@ fn render_json_messages(
                                     &mut json_buf,
                                     &messages[idx],
                                     tools,
+                                    media_mode,
                                 )?;
                             }
                             JsonToolItem::OutputEntry(entry) => {
-                                write_json_output_entry(&mut out, &mut json_buf, entry, tools)?;
+                                write_json_output_entry(
+                                    &mut out,
+                                    &mut json_buf,
+                                    entry,
+                                    tools,
+                                    media_mode,
+                                )?;
                             }
                         }
                     }
                 } else {
                     for msg in &messages[block_start..=block_end] {
-                        write_json_tool_response(&mut out, &mut json_buf, msg, tools)?;
+                        write_json_tool_response(&mut out, &mut json_buf, msg, tools, media_mode)?;
                     }
                 }
 
@@ -1139,7 +1236,7 @@ fn render_json_messages(
             "system" => {
                 out.push_str(SYSTEM_TAG);
                 if let Some(content) = m.get("content") {
-                    write_json_visible_text(&mut out, content, true);
+                    write_json_visible_text(&mut out, content, true, media_mode);
                 }
                 i += 1;
             }
@@ -1167,7 +1264,12 @@ fn is_text_only_content_array(arr: &[JsonValue]) -> bool {
 /// Write `visible_text(content)` for a JSON value. When `apply_msg_content_fix` is true
 /// (top-level `message.content`), replicates `may_be_fix_msg_content` flattening of
 /// text-only arrays with `"\n"`.
-fn write_json_visible_text(out: &mut String, content: &JsonValue, apply_msg_content_fix: bool) {
+fn write_json_visible_text(
+    out: &mut String,
+    content: &JsonValue,
+    apply_msg_content_fix: bool,
+    media_mode: MediaPlaceholderMode,
+) {
     match content {
         JsonValue::String(s) => out.push_str(s),
         JsonValue::Array(arr) => {
@@ -1194,10 +1296,10 @@ fn write_json_visible_text(out: &mut String, content: &JsonValue, apply_msg_cont
                                         write_jinja_value_display(out, text);
                                     }
                                 }
-                                "image" | "image_url" => out.push_str(IMAGE_PLACEHOLDER),
-                                "video" | "video_url" => out.push_str(VIDEO_PLACEHOLDER),
+                                "image" | "image_url" => out.push_str(media_mode.image()),
+                                "video" | "video_url" => out.push_str(media_mode.video()),
                                 "audio" | "audio_url" | "input_audio" => {
-                                    out.push_str(AUDIO_PLACEHOLDER);
+                                    out.push_str(media_mode.audio());
                                 }
                                 _ => {}
                             }
@@ -1234,6 +1336,7 @@ fn write_json_assistant(
     idx: usize,
     last_user_index: isize,
     clear_thinking: bool,
+    media_mode: MediaPlaceholderMode,
 ) -> Result<()> {
     out.push_str(ASSISTANT_TAG);
 
@@ -1241,7 +1344,7 @@ fn write_json_assistant(
     let content_str: &str = match m.get("content") {
         Some(JsonValue::String(s)) => s.as_str(),
         Some(other) => {
-            write_json_visible_text(&mut content_owned, other, true);
+            write_json_visible_text(&mut content_owned, other, true, media_mode);
             content_owned.as_str()
         }
         None => "",
@@ -1383,13 +1486,14 @@ fn write_json_output_entry(
     json_buf: &mut Vec<u8>,
     entry: &JsonValue,
     tools: Option<&[JsonValue]>,
+    media_mode: MediaPlaceholderMode,
 ) -> Result<()> {
     let output = entry.get("output").unwrap_or(&JsonValue::Null);
     if is_tool_reference_array(output) {
         write_tool_references_to_response(out, json_buf, output.as_array().unwrap(), tools)?;
     } else {
         out.push_str(TOOL_RESPONSE_OPEN);
-        write_json_visible_text(out, output, false);
+        write_json_visible_text(out, output, false, media_mode);
         out.push_str(TOOL_RESPONSE_CLOSE);
     }
     Ok(())
@@ -1400,6 +1504,7 @@ fn write_json_tool_response(
     json_buf: &mut Vec<u8>,
     m: &JsonValue,
     tools: Option<&[JsonValue]>,
+    media_mode: MediaPlaceholderMode,
 ) -> Result<()> {
     let Some(content) = m.get("content") else {
         out.push_str(TOOL_RESPONSE_OPEN);
@@ -1419,12 +1524,12 @@ fn write_json_tool_response(
         }
         JsonValue::Array(arr) if json_is_list_of_outputs(m) => {
             for entry in arr {
-                write_json_output_entry(out, json_buf, entry, tools)?;
+                write_json_output_entry(out, json_buf, entry, tools, media_mode)?;
             }
         }
         _ => {
             out.push_str(TOOL_RESPONSE_OPEN);
-            write_json_visible_text(out, content, true);
+            write_json_visible_text(out, content, true, media_mode);
             out.push_str(TOOL_RESPONSE_CLOSE);
         }
     }
