@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
-use dynamo_renderer::glm54::{GLM54_CHAT_TEMPLATE, Glm54Formatter};
+use dynamo_renderer::glm54::{GLM53_CHAT_TEMPLATE, GLM54_CHAT_TEMPLATE, Glm54Formatter};
 use dynamo_renderer::{
     ChatTemplate, ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter,
     PromptRenderError, may_be_fix_tool_schema,
@@ -157,17 +157,26 @@ fn glm54_chat_template_config() -> ChatTemplate {
     .unwrap()
 }
 
-fn build_pair(
+fn glm53_chat_template_config() -> ChatTemplate {
+    serde_json::from_value(json!({
+        "eos_token": "<|endoftext|>",
+        "chat_template": GLM53_CHAT_TEMPLATE,
+    }))
+    .unwrap()
+}
+
+fn build_pair_for(
+    make_config: impl Fn() -> ChatTemplate,
     exclude_tools_when_tool_choice_none: bool,
 ) -> (Arc<dyn OAIPromptFormatter>, Arc<dyn OAIPromptFormatter>) {
     let PromptFormatter::OAI(native) = PromptFormatter::from_parts(
-        glm54_chat_template_config(),
+        make_config(),
         ContextMixins::default(),
         exclude_tools_when_tool_choice_none,
     )
     .unwrap();
     let PromptFormatter::OAI(jinja) = PromptFormatter::from_parts_jinja(
-        glm54_chat_template_config(),
+        make_config(),
         ContextMixins::default(),
         exclude_tools_when_tool_choice_none,
     )
@@ -175,46 +184,106 @@ fn build_pair(
     (native, jinja)
 }
 
-fn assert_parity_typed(name: &str, req: TypedRequest, exclude_tools_when_none: bool) {
-    let (native, jinja) = build_pair(exclude_tools_when_none);
+fn build_pair(
+    exclude_tools_when_tool_choice_none: bool,
+) -> (Arc<dyn OAIPromptFormatter>, Arc<dyn OAIPromptFormatter>) {
+    build_pair_for(
+        glm54_chat_template_config,
+        exclude_tools_when_tool_choice_none,
+    )
+}
+
+fn assert_parity_typed_variant(
+    variant: &str,
+    make_config: impl Fn() -> ChatTemplate,
+    name: &str,
+    req: &TypedRequest,
+    exclude_tools_when_none: bool,
+) {
+    let (native, jinja) = build_pair_for(make_config, exclude_tools_when_none);
     assert!(
         native.handles_tool_call_arg_normalization(),
-        "PromptFormatter::from_parts must auto-dispatch GLM-5.4 to Glm54Formatter"
+        "PromptFormatter::from_parts must auto-dispatch {variant} to Glm54Formatter"
     );
     assert!(!jinja.handles_tool_call_arg_normalization());
 
     let expected = jinja
-        .render(&req)
-        .unwrap_or_else(|e| panic!("[{name}] jinja render failed: {e:#}"));
+        .render(req)
+        .unwrap_or_else(|e| panic!("[{variant}:{name}] jinja render failed: {e:#}"));
     let actual_fast = native
-        .render(&req)
-        .unwrap_or_else(|e| panic!("[{name}] native fast-path render failed: {e:#}"));
+        .render(req)
+        .unwrap_or_else(|e| panic!("[{variant}:{name}] native fast-path render failed: {e:#}"));
     assert_eq!(
         actual_fast, expected,
-        "[{name}] native fast-path mismatch vs MiniJinja"
+        "[{variant}:{name}] native fast-path mismatch vs MiniJinja"
     );
 
-    let req_json_fallback = req.without_typed();
+    let req_json_fallback = TypedRequest {
+        inner: req.inner.clone(),
+        add_generation_prompt: req.add_generation_prompt,
+        chat_template_args: req.chat_template_args.clone(),
+        expose_typed: false,
+    };
     let actual_fallback = native
         .render(&req_json_fallback)
-        .unwrap_or_else(|e| panic!("[{name}] native JSON-fallback render failed: {e:#}"));
+        .unwrap_or_else(|e| panic!("[{variant}:{name}] native JSON-fallback render failed: {e:#}"));
     assert_eq!(
         actual_fallback, expected,
-        "[{name}] native JSON-fallback mismatch vs MiniJinja"
+        "[{variant}:{name}] native JSON-fallback mismatch vs MiniJinja"
+    );
+}
+
+fn assert_parity_typed(name: &str, req: TypedRequest, exclude_tools_when_none: bool) {
+    assert_parity_typed_variant(
+        "glm54",
+        glm54_chat_template_config,
+        name,
+        &req,
+        exclude_tools_when_none,
+    );
+    assert_parity_typed_variant(
+        "glm53",
+        glm53_chat_template_config,
+        name,
+        &req,
+        exclude_tools_when_none,
+    );
+}
+
+fn assert_parity_raw_variant(
+    variant: &str,
+    make_config: impl Fn() -> ChatTemplate,
+    name: &str,
+    req: &RawJsonRequest,
+    exclude_tools_when_none: bool,
+) {
+    let (native, jinja) = build_pair_for(make_config, exclude_tools_when_none);
+    let expected = jinja
+        .render(req)
+        .unwrap_or_else(|e| panic!("[{variant}:{name}] jinja render failed: {e:#}"));
+    let actual = native
+        .render(req)
+        .unwrap_or_else(|e| panic!("[{variant}:{name}] native raw render failed: {e:#}"));
+    assert_eq!(
+        actual, expected,
+        "[{variant}:{name}] native raw mismatch vs MiniJinja"
     );
 }
 
 fn assert_parity_raw(name: &str, req: RawJsonRequest, exclude_tools_when_none: bool) {
-    let (native, jinja) = build_pair(exclude_tools_when_none);
-    let expected = jinja
-        .render(&req)
-        .unwrap_or_else(|e| panic!("[{name}] jinja render failed: {e:#}"));
-    let actual = native
-        .render(&req)
-        .unwrap_or_else(|e| panic!("[{name}] native raw render failed: {e:#}"));
-    assert_eq!(
-        actual, expected,
-        "[{name}] native raw mismatch vs MiniJinja"
+    assert_parity_raw_variant(
+        "glm54",
+        glm54_chat_template_config,
+        name,
+        &req,
+        exclude_tools_when_none,
+    );
+    assert_parity_raw_variant(
+        "glm53",
+        glm53_chat_template_config,
+        name,
+        &req,
+        exclude_tools_when_none,
     );
 }
 
@@ -272,22 +341,111 @@ fn sample_tools() -> JsonValue {
 
 #[test]
 fn auto_dispatch_matches_exact_template_only() {
-    let PromptFormatter::OAI(matched) =
-        PromptFormatter::from_parts(glm54_chat_template_config(), ContextMixins::default(), true)
-            .unwrap();
-    assert!(matched.handles_tool_call_arg_normalization());
-    assert!(matched.supports_add_generation_prompt());
+    for (label, cfg, template_src) in [
+        ("glm54", glm54_chat_template_config(), GLM54_CHAT_TEMPLATE),
+        ("glm53", glm53_chat_template_config(), GLM53_CHAT_TEMPLATE),
+    ] {
+        let PromptFormatter::OAI(matched) =
+            PromptFormatter::from_parts(cfg, ContextMixins::default(), true).unwrap();
+        assert!(
+            matched.handles_tool_call_arg_normalization(),
+            "{label} must auto-dispatch"
+        );
+        assert!(matched.supports_add_generation_prompt());
 
-    // Any 1-byte modification must fall back to MiniJinja.
-    let modified = format!("{GLM54_CHAT_TEMPLATE}\n");
-    let modified_cfg: ChatTemplate = serde_json::from_value(json!({
-        "eos_token": "<|endoftext|>",
-        "chat_template": modified,
-    }))
-    .unwrap();
-    let PromptFormatter::OAI(fallback) =
-        PromptFormatter::from_parts(modified_cfg, ContextMixins::default(), true).unwrap();
-    assert!(!fallback.handles_tool_call_arg_normalization());
+        // Any 1-byte modification must fall back to MiniJinja.
+        let modified = format!("{template_src}\n");
+        let modified_cfg: ChatTemplate = serde_json::from_value(json!({
+            "eos_token": "<|endoftext|>",
+            "chat_template": modified,
+        }))
+        .unwrap();
+        let PromptFormatter::OAI(fallback) =
+            PromptFormatter::from_parts(modified_cfg, ContextMixins::default(), true).unwrap();
+        assert!(
+            !fallback.handles_tool_call_arg_normalization(),
+            "{label} modified template must fall back to MiniJinja"
+        );
+    }
+
+    // Verify GLM-5.3 emits text-only multimodal reminders (not GLM-5.4 media tokens).
+    let (glm53_native, glm53_jinja) = build_pair_for(glm53_chat_template_config, true);
+    let media_req = TypedRequest::from_json(json!({
+        "model": "zai-org/GLM-5.3",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "See: "},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "video_url", "video_url": {"url": "https://example.com/b.mp4"}},
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+            ]
+        }]
+    }));
+    let out = glm53_native.render(&media_req).unwrap();
+    let expected = glm53_jinja.render(&media_req).unwrap();
+    assert_eq!(out, expected);
+    assert!(out.contains("<reminder>You are unable to process this image"));
+    assert!(out.contains("<reminder>You are unable to process this video"));
+    assert!(out.contains("<reminder>You are unable to process this audio"));
+    assert!(!out.contains("<|begin_of_image|>"));
+
+    // Verify case-sensitive tool-call ID reordering (`call_A` vs `call_a`) and partial subset
+    // match MiniJinja byte-for-byte on both GLM-5.4 and GLM-5.3.
+    assert_parity_typed(
+        "glm53_case_sensitive_and_partial_tool_sort",
+        TypedRequest::from_json(json!({
+            "model": "zai-org/GLM-5.3",
+            "tools": sample_tools(),
+            "messages": [
+                {"role": "user", "content": "Run tools"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Checking both.",
+                    "tool_calls": [
+                        {"id": "call_A", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"A.rs\"}"}},
+                        {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}},
+                        {"id": "call_B", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"B.rs\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_B", "content": "res_B"},
+                {"role": "tool", "tool_call_id": "call_a", "content": "res_a"}
+            ]
+        })),
+        true,
+    );
+
+    // Verify all 7 media part types across user & tool messages match MiniJinja on both GLM-5.4 and GLM-5.3.
+    assert_parity_raw(
+        "glm53_all_7_media_types_user_and_tool",
+        RawJsonRequest::new(json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "prefix "},
+                    {"type": "image", "image": "x"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/1.png"}},
+                    {"type": "video", "video": "y"},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/2.mp4"}},
+                    {"type": "audio", "audio": "z"},
+                    {"type": "audio_url", "audio_url": {"url": "https://example.com/3.wav"}},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                    {"type": "text", "text": " suffix"}
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "t1",
+                "content": [
+                    {"type": "text", "text": "tool "},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/t.png"}},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/t.mp4"}},
+                    {"type": "audio_url", "audio_url": {"url": "https://example.com/t.wav"}}
+                ]
+            }
+        ])),
+        true,
+    );
 }
 
 #[test]

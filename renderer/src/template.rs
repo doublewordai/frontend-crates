@@ -153,7 +153,10 @@ impl PromptFormatter {
         if let Some(formatter) =
             super::glm54::try_from_chat_template(&config, exclude_tools_when_tool_choice_none)
         {
-            tracing::info!("Matched GLM-5.4 chat template, using native Rust formatter");
+            tracing::info!(
+                variant = formatter.variant_name(),
+                "Matched GLM-5.x chat template, using native Rust formatter"
+            );
             return Ok(Self::OAI(Arc::new(formatter)));
         }
         Self::from_parts_jinja(config, context, exclude_tools_when_tool_choice_none)
