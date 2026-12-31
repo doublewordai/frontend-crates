@@ -227,6 +227,18 @@ pub mod traits {
             Err(Error::msg("tokenizer does not support prefix caching"))
         }
 
+        /// Validate that whole renderer segments can be cached by their exact
+        /// `(text, allow_special)` key in [`CachedTokenizer::encode_segments`].
+        ///
+        /// Unlike [`Self::validate_prefix_cache`], whole-segment caching never splits
+        /// text at special-token boundaries — it only requires that encoding a segment
+        /// independently produces the same token IDs as encoding it in a segment slice
+        /// (with no cross-segment truncation, padding, or post-processor injection).
+        /// Defaults to [`Self::validate_prefix_cache`].
+        fn validate_segment_cache(&self) -> Result<()> {
+            self.validate_prefix_cache()
+        }
+
         /// Validate that a segment which allows special tokens encodes to the ids
         /// [`Encoder::encode`] gives its text, so the prefix cache can serve it.
         ///

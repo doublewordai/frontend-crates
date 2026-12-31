@@ -178,7 +178,7 @@ impl KimiK3StreamCursor {
                 break;
             }
             let progressed = match &self.state {
-                CursorState::SeekingCall { .. } => self.step_seeking_call(payload),
+                CursorState::SeekingCall { .. } => self.step_seeking_call(payload, out),
                 CursorState::InCall(_) => self.step_in_call(payload, out),
                 CursorState::InStringArg(_) => self.step_in_string_arg(payload, out),
                 CursorState::InStructuredArg { .. } => self.step_in_structured_arg(payload, out),
@@ -191,7 +191,7 @@ impl KimiK3StreamCursor {
         }
     }
 
-    fn step_seeking_call(&mut self, payload: &str) -> bool {
+    fn step_seeking_call(&mut self, payload: &str, out: &mut Vec<GuidedDelta>) -> bool {
         let entered_tools = match self.state {
             CursorState::SeekingCall { entered_tools } => entered_tools,
             _ => unreachable!(),
@@ -272,14 +272,20 @@ impl KimiK3StreamCursor {
                 return false;
             }
             self.scanned += prefix_len + sep_pos + SEP.len();
-            self.state = CursorState::InCall(ActiveCall {
+            let mut call = ActiveCall {
                 tool_name: tool_name.to_string(),
                 in_tools: entered_tools,
                 committed: false,
                 has_args: false,
                 is_json_mode: false,
                 seen_keys: HashSet::new(),
-            });
+            };
+            // Commit the tool-call opener (`{id, type: "function", function: {name, arguments: ""}}`)
+            // as soon as `<|open|>call tool="..." ...<|sep|>` closes, rather than waiting through
+            // the first `<|open|>argument` header, scalar close, or structured/json holdback.
+            // Same-chunk argument deltas coalesce into this `GuidedDelta` in `emit_delta`.
+            self.emit_delta(&mut call, String::new(), out);
+            self.state = CursorState::InCall(call);
             return true;
         }
 
@@ -334,7 +340,7 @@ impl KimiK3StreamCursor {
             };
             let in_tools = call.in_tools;
             if !call.is_json_mode {
-                if !call.committed {
+                if !call.has_args {
                     // Empty argument object `{}`.
                     self.emit_delta(&mut call, "{}".to_string(), out);
                 } else {

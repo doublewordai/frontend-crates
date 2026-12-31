@@ -4081,6 +4081,116 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kimi_k3_emits_tool_name_opener_immediately_on_call_header() {
+        // Verify that `<|open|>call tool="..." index="1"<|sep|>` emits the tool-call
+        // opener (`{id, type: "function", function: {name, arguments: ""}}`) immediately
+        // before any `<|open|>argument`, `<|open|>json`, or `<|close|>call` arrives, and
+        // reconciles cleanly for zero-arg, scalar, structured, raw-json, and string calls.
+        let cases: &[(&str, &str, Vec<&str>, &str)] = &[
+            ("zero_arg", "ping", vec!["<|close|>call<|sep|>"], "{}"),
+            (
+                "scalar_first_arg",
+                "set_limit",
+                vec![
+                    "<|open|>argument key=\"limit\" type=\"number\"<|sep|>42",
+                    "<|close|>argument<|sep|><|close|>call<|sep|>",
+                ],
+                r#"{"limit":42}"#,
+            ),
+            (
+                "structured_first_arg",
+                "patch_cfg",
+                vec![
+                    "<|open|>argument key=\"cfg\" type=\"object\"<|sep|>{ \"a\" : 1 }",
+                    "<|close|>argument<|sep|><|close|>call<|sep|>",
+                ],
+                r#"{"cfg":{"a":1}}"#,
+            ),
+            (
+                "raw_json_arg",
+                "raw_call",
+                vec![
+                    "<|open|>json<|sep|>{\"k\":\"v\"}",
+                    "<|close|>json<|sep|><|close|>call<|sep|>",
+                ],
+                r#"{"k":"v"}"#,
+            ),
+            (
+                "string_first_arg",
+                "read_file",
+                vec![
+                    "<|open|>argument key=\"path\" type=\"string\"<|sep|>src/lib.rs",
+                    "<|close|>argument<|sep|><|close|>call<|sep|>",
+                ],
+                r#"{"path":"src/lib.rs"}"#,
+            ),
+        ];
+
+        for (label, tool_name, tail_chunks, expected_args) in cases {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            let mut output = Box::pin(apply_tool_calling_jail(
+                Some("kimi_k3".to_string()),
+                None,
+                None,
+                false,
+                rx,
+            ));
+
+            tx.unbounded_send(text_chunk("<|open|>tools<|sep|>"))
+                .unwrap();
+            tx.unbounded_send(text_chunk(&format!(
+                "<|open|>call tool=\"{tool_name}\" index=\"1\"<|sep|>"
+            )))
+            .unwrap();
+
+            let mut early = Vec::new();
+            while let Ok(Some(resp)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), output.next()).await
+            {
+                early.push(resp);
+            }
+            let early_calls = reassemble_tool_calls(&early);
+            assert_eq!(
+                early_calls,
+                vec![((*tool_name).to_string(), String::new())],
+                "{label}: expected immediate empty-args opener after <|open|>call ...<|sep|>, got {early:?}"
+            );
+
+            for chunk in tail_chunks {
+                tx.unbounded_send(text_chunk(chunk)).unwrap();
+            }
+            tx.unbounded_send(text_chunk(
+                "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            ))
+            .unwrap();
+            tx.unbounded_send(terminal_chunk()).unwrap();
+            drop(tx);
+
+            let mut all = early;
+            while let Some(resp) = output.next().await {
+                all.push(resp);
+            }
+
+            assert_eq!(
+                reassemble_tool_calls(&all),
+                vec![((*tool_name).to_string(), (*expected_args).to_string())],
+                "{label}: reassembled tool call mismatch"
+            );
+
+            let id_count: usize = all
+                .iter()
+                .filter_map(|r| r.data.as_ref())
+                .flat_map(|d| &d.choices)
+                .filter_map(|c| c.delta.tool_calls.as_ref())
+                .flatten()
+                .filter(|tc| tc.id.is_some())
+                .count();
+            assert_eq!(id_count, 1, "{label}: expected exactly one call id");
+            assert_eq!(collect_text_content(&all), "", "{label}: leaked text");
+        }
+    }
+
     /// Helper: build a single-choice stream chunk with text content and logprobs
     #[allow(deprecated)]
     fn text_chunk_with_logprobs(text: &str) -> Annotated<CreateChatCompletionStreamResponse> {

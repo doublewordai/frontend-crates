@@ -115,7 +115,8 @@ pub type CacheTokenUsageFn = Arc<dyn Fn(CacheTokenUsage) + Send + Sync>;
 pub struct CachedTokenizer {
     inner: Arc<dyn Tokenizer>,
     l1: L1Cache,
-    l1_enabled: bool,
+    prefix_cache_enabled: bool,
+    segment_cache_enabled: bool,
     /// Segments that allow special tokens share `encode`'s prefix entries.
     segment_prefixes: bool,
     extend_on_hit: bool,
@@ -177,36 +178,49 @@ impl CachedTokenizer {
         mut special_tokens: Vec<String>,
         make_cache: impl FnOnce(Vec<String>) -> L1Cache,
     ) -> Result<Self> {
-        inner.validate_prefix_cache()?;
+        let prefix_ok = inner.validate_prefix_cache().is_ok();
+        let segment_ok = inner.validate_segment_cache().is_ok();
+        if !prefix_ok && !segment_ok {
+            // Preserve the primary prefix-cache compatibility error.
+            inner.validate_prefix_cache()?;
+        }
         special_tokens.retain(|token| !token.is_empty());
 
         // Overlapping matches can create a cache boundary inside a token selected by the
-        // inner tokenizer. Preserve correctness by bypassing this optional optimization.
-        let overlapping_specials = match l1::first_unsafe_overlap(&special_tokens) {
-            Some((first, second)) => {
-                tracing::warn!(
-                    target: "tokenizer",
-                    first_token = first,
-                    second_token = second,
-                    special_token_count = special_tokens.len(),
-                    "special tokens can overlap; tokenizer prefix cache disabled"
-                );
-                true
+        // inner tokenizer. Preserve correctness by bypassing prefix splitting when unsafe.
+        let overlapping_specials = if prefix_ok {
+            match l1::first_unsafe_overlap(&special_tokens) {
+                Some((first, second)) => {
+                    tracing::warn!(
+                        target: "tokenizer",
+                        first_token = first,
+                        second_token = second,
+                        special_token_count = special_tokens.len(),
+                        "special tokens can overlap; tokenizer prefix cache disabled"
+                    );
+                    true
+                }
+                None => false,
             }
-            None => false,
+        } else {
+            false
         };
 
-        let l1_enabled = !special_tokens.is_empty() && !overlapping_specials;
-        let cache_tokens = if l1_enabled {
+        let prefix_cache_enabled = prefix_ok && !special_tokens.is_empty() && !overlapping_specials;
+        let segment_cache_enabled =
+            segment_ok && !special_tokens.is_empty() && !overlapping_specials;
+        let cache_tokens = if prefix_cache_enabled {
             special_tokens
         } else {
             Vec::new()
         };
-        let segment_prefixes = l1_enabled && inner.validate_segment_prefix_cache().is_ok();
+        let segment_prefixes =
+            prefix_cache_enabled && inner.validate_segment_prefix_cache().is_ok();
         Ok(Self {
             inner,
             l1: make_cache(cache_tokens),
-            l1_enabled,
+            prefix_cache_enabled,
+            segment_cache_enabled,
             segment_prefixes,
             extend_on_hit: false,
             token_observer: None,
@@ -293,7 +307,7 @@ impl CachedTokenizer {
     /// Shared storage statistics scan the namespace; private caches use Moka's totals.
     /// Results can change under concurrent writes. Disabled wrappers report zeroes.
     pub fn cache_stats(&self) -> L1CacheStats {
-        if self.l1_enabled {
+        if self.prefix_cache_enabled || self.segment_cache_enabled {
             self.l1.stats()
         } else {
             L1CacheStats::default()
@@ -308,7 +322,7 @@ impl CachedTokenizer {
 
 impl Encoder for CachedTokenizer {
     fn encode(&self, input: &str) -> Result<Encoding> {
-        if !self.l1_enabled {
+        if !self.prefix_cache_enabled {
             return self.inner.encode(input);
         }
 
@@ -318,10 +332,9 @@ impl Encoder for CachedTokenizer {
     }
 
     fn encode_batch(&self, inputs: &[&str]) -> Result<Vec<Encoding>> {
-        // True passthrough when L1 is disabled — delegate to the inner's native
-        // batch path (which may be rayon-parallel for HF) instead of falling
-        // through per-item.
-        if !self.l1_enabled {
+        // True passthrough when L1 prefix caching is disabled — delegate to the inner's
+        // native batch path (which may be rayon-parallel) instead of falling through per-item.
+        if !self.prefix_cache_enabled {
             return self.inner.encode_batch(inputs);
         }
 
@@ -332,7 +345,7 @@ impl Encoder for CachedTokenizer {
     }
 
     fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
-        if !self.l1_enabled {
+        if !self.segment_cache_enabled {
             return self.inner.encode_segments(segments);
         }
 
