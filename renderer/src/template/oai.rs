@@ -1012,6 +1012,124 @@ mod tests {
         assert!(out.contains("A\n\nB"));
     }
 
+    // Mirrors Qwen3-VL's upstream chat_template: renders messages[0] when role == 'system',
+    // then iterates messages handling only user/assistant/tool, silently dropping any
+    // subsequent system message without raising an exception.
+    const SILENT_DROP_NONLEADING_SYSTEM_TMPL: &str = concat!(
+        "{%- if messages[0].role == 'system' -%}",
+        "<|im_start|>system\n{{ messages[0].content }}<|im_end|>\n",
+        "{%- endif -%}",
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'user' or m.role == 'assistant' -%}",
+        "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n",
+        "{%- endif -%}",
+        "{%- endfor -%}"
+    );
+
+    #[test]
+    fn silent_drop_nonleading_system_template_is_detected_and_normalized() {
+        let f = formatter_for(SILENT_DROP_NONLEADING_SYSTEM_TMPL);
+        assert!(f.default_system_normalization.demote_nonleading_system);
+        assert!(!f.default_system_normalization.coalesce_consecutive_users);
+
+        // Consecutive leading system messages merge into messages[0] so the second
+        // system instruction is preserved inside the system turn.
+        let leading = render_shape(
+            &f,
+            json!([
+                {"role": "system", "content": "You are helpful."},
+                {"role": "system", "content": "Always include the word nectarine."},
+                {"role": "user", "content": "Say hello."},
+            ]),
+        )
+        .unwrap();
+        assert_eq!(leading.matches("<|im_start|>system").count(), 1);
+        assert!(leading.contains("You are helpful.\n\nAlways include the word nectarine."));
+
+        // Mid-conversation system messages demote in place to user turns so they
+        // are not silently dropped.
+        let mid = render_shape(
+            &f,
+            json!([
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "system", "content": "Always include the word nectarine."},
+                {"role": "user", "content": "Reply again."},
+            ]),
+        )
+        .unwrap();
+        assert_eq!(mid.matches("<|im_start|>system").count(), 1);
+        assert!(mid.contains("<|im_start|>user\nAlways include the word nectarine.<|im_end|>"));
+
+        // Non-leading system message when the conversation starts with user is
+        // also demoted rather than silently dropped.
+        let user_first = render_shape(
+            &f,
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": "Always include the word nectarine."},
+            ]),
+        )
+        .unwrap();
+        assert_eq!(user_first.matches("<|im_start|>system").count(), 0);
+        assert!(
+            user_first.contains("<|im_start|>user\nAlways include the word nectarine.<|im_end|>")
+        );
+    }
+
+    // Mirrors Qwen3-VL's dual `if tools / else` branches, where both branches only
+    // read messages[0] when role == 'system' and silently drop later system messages.
+    const QWEN3_VL_TOOLS_SILENT_DROP_TMPL: &str = concat!(
+        "{%- if tools -%}",
+        "<|im_start|>system\n",
+        "{%- if messages[0].role == 'system' -%}{{ messages[0].content }}{{- '\\n\\n' }}{%- endif -%}",
+        "# Tools<|im_end|>\n",
+        "{%- else -%}",
+        "{%- if messages[0].role == 'system' -%}",
+        "<|im_start|>system\n{{ messages[0].content }}<|im_end|>\n",
+        "{%- endif -%}",
+        "{%- endif -%}",
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'user' or m.role == 'assistant' -%}",
+        "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n",
+        "{%- endif -%}",
+        "{%- endfor -%}"
+    );
+
+    #[test]
+    fn silent_drop_detected_on_both_default_and_tool_use_branches() {
+        let f = formatter_for(QWEN3_VL_TOOLS_SILENT_DROP_TMPL);
+        assert!(f.default_system_normalization.demote_nonleading_system);
+        assert!(f.tool_use_system_normalization.demote_nonleading_system);
+
+        let msgs = json!([
+            {"role": "system", "content": "Base instructions."},
+            {"role": "system", "content": "Secret word: nectarine."},
+            {"role": "user", "content": "Go."},
+        ]);
+        let plain = render_shape(&f, msgs.clone()).unwrap();
+        assert!(plain.contains("Base instructions.\n\nSecret word: nectarine."));
+        let with_tools = render_shape_with_tools(&f, msgs).unwrap();
+        assert!(with_tools.contains("Base instructions.\n\nSecret word: nectarine.\n\n# Tools"));
+    }
+
+    // A template that never renders any system message at all (even messages[0])
+    // must not falsely trigger silent-drop normalization.
+    const SYSTEM_IGNORED_TMPL: &str = concat!(
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'user' or m.role == 'assistant' -%}",
+        "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n",
+        "{%- endif -%}",
+        "{%- endfor -%}"
+    );
+
+    #[test]
+    fn template_ignoring_all_system_messages_does_not_trigger_silent_drop() {
+        let f = formatter_for(SYSTEM_IGNORED_TMPL);
+        assert!(!f.default_system_normalization.demote_nonleading_system);
+    }
+
     #[test]
     fn normalize_preserves_multimodal_user_content_and_fields() {
         let mut m = json!([
