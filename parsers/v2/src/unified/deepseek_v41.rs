@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use crate::tool_calling::scan::{
     BareRecoveryLatch, InvokeBoundary, InvokeBoundaryFactory, InvokeEmitter, InvokeLatch,
-    ReasoningSpec, WrappedBlockScanner, WrappedBlockSpec,
+    ReasoningSpec, WrappedBlockScanner, WrappedBlockSpec, marker_prefix_suffix_len,
 };
 use crate::tool_calling::traits::{Tool, ToolCallDelta};
 use crate::tool_calling::{resolve_parameter_key, tool_declares_parameter};
@@ -49,6 +51,7 @@ pub(crate) fn deepseek_v41_unified(tools: &[Tool]) -> Box<dyn UnifiedParser> {
         spec,
         DeepSeekV41 {
             tools: tools.to_vec(),
+            partial: None,
         },
     )
     .with_reasoning(ReasoningSpec {
@@ -73,20 +76,51 @@ fn find_header_close(text: &str, start: usize, in_quote: &mut bool) -> Option<us
     None
 }
 
-fn parameter_header(text: &str) -> Option<(&str, bool, &str)> {
-    let after_prefix = text.strip_prefix(PARAMETER_START)?;
-    let (raw_name, rest) = after_prefix.split_once('"')?;
+enum ParameterHeader<'a> {
+    Incomplete,
+    Invalid,
+    Complete {
+        raw_name: &'a str,
+        is_string: bool,
+        value: &'a str,
+    },
+}
+
+fn parse_parameter_header(text: &str) -> ParameterHeader<'_> {
+    let Some(after_prefix) = text.strip_prefix(PARAMETER_START) else {
+        return ParameterHeader::Invalid;
+    };
+    let Some((raw_name, rest)) = after_prefix.split_once('"') else {
+        return ParameterHeader::Incomplete;
+    };
     if raw_name.is_empty() {
-        return None;
+        return ParameterHeader::Invalid;
     }
     let mut in_quote = false;
-    let close_at = find_header_close(rest, 0, &mut in_quote)?;
+    let Some(close_at) = find_header_close(rest, 0, &mut in_quote) else {
+        return ParameterHeader::Incomplete;
+    };
     let attrs = &rest[..close_at];
     let value = &rest[close_at + 1..];
     let is_string = attrs.contains(r#"string="true""#)
         || attrs.contains("string='true'")
         || attrs.contains("string=true");
-    Some((raw_name, is_string, value))
+    ParameterHeader::Complete {
+        raw_name,
+        is_string,
+        value,
+    }
+}
+
+fn parameter_header(text: &str) -> Option<(&str, bool, &str)> {
+    match parse_parameter_header(text) {
+        ParameterHeader::Complete {
+            raw_name,
+            is_string,
+            value,
+        } => Some((raw_name, is_string, value)),
+        ParameterHeader::Incomplete | ParameterHeader::Invalid => None,
+    }
 }
 
 fn parse_invoke_header(invoke: &str) -> Option<(&str, &str)> {
@@ -345,14 +379,363 @@ fn invocation_boundary() -> Box<dyn InvokeBoundary> {
 
 struct DeepSeekV41 {
     tools: Vec<Tool>,
+    partial: Option<PartialInvoke>,
+}
+
+/// Append-only streaming state for one open DeepSeek V4.1 invocation.
+struct PartialInvoke {
+    tool_index: usize,
+    name: String,
+    header_emitted: bool,
+    emitted_json: String,
+    emitted_keys: HashSet<String>,
+    scan_cursor: usize,
+    seen_parameters: HashSet<String>,
+    active: Option<ActiveParameter>,
+    blocked: bool,
+}
+
+enum ActiveParameter {
+    String(ActiveStringParameter),
+    NonString {
+        name: String,
+        value_start: usize,
+        close_scan_cursor: usize,
+    },
+}
+
+struct ActiveStringParameter {
+    name: String,
+    value_cursor: usize,
+    close_scan_cursor: usize,
+    trailing_whitespace: String,
+    opener_pending: String,
+    paused: bool,
+}
+
+fn json_string_fragment(text: &str) -> String {
+    let encoded = serde_json::to_string(text).expect("serializing a string cannot fail");
+    encoded[1..encoded.len() - 1].to_string()
+}
+
+fn append_string_fragment(
+    active: &mut ActiveStringParameter,
+    chunk: &str,
+    emitted_keys: &mut HashSet<String>,
+    arguments: &mut String,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let content_end = chunk.trim_end().len();
+    if content_end == 0 {
+        active.trailing_whitespace.push_str(chunk);
+        return;
+    }
+    if !active.opener_pending.is_empty() {
+        arguments.push_str(&active.opener_pending);
+        active.opener_pending.clear();
+        emitted_keys.insert(active.name.clone());
+    }
+    if !active.trailing_whitespace.is_empty() {
+        arguments.push_str(&json_string_fragment(&active.trailing_whitespace));
+        active.trailing_whitespace.clear();
+    }
+    arguments.push_str(&json_string_fragment(&chunk[..content_end]));
+    if content_end < chunk.len() {
+        active.trailing_whitespace.push_str(&chunk[content_end..]);
+    }
+}
+
+fn serialize_arguments_in_order(
+    arguments: &Map<String, Value>,
+    source_order: &[String],
+) -> anyhow::Result<String> {
+    let mut out = String::from("{");
+    let mut first = true;
+    let mut emitted = HashSet::with_capacity(arguments.len());
+    for key in source_order {
+        if let Some(value) = arguments.get(key)
+            && emitted.insert(key.as_str())
+        {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&serde_json::to_string(key)?);
+            out.push(':');
+            out.push_str(&serde_json::to_string(value)?);
+        }
+    }
+    for (key, value) in arguments {
+        if emitted.insert(key.as_str()) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&serde_json::to_string(key)?);
+            out.push(':');
+            out.push_str(&serde_json::to_string(value)?);
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn reconcile_diverged_arguments(
+    partial: &PartialInvoke,
+    arguments: &Map<String, Value>,
+    source_order: &[String],
+    duplicate_keys: &HashSet<String>,
+) -> anyhow::Result<String> {
+    let mut suffix = String::new();
+    let active_open_key = match &partial.active {
+        Some(ActiveParameter::String(active)) if active.opener_pending.is_empty() => {
+            suffix.push('"');
+            Some(active.name.as_str())
+        }
+        _ => None,
+    };
+    let mut appended = HashSet::new();
+    for key in source_order {
+        if let Some(value) = arguments.get(key)
+            && (!partial.emitted_keys.contains(key)
+                || duplicate_keys.contains(key)
+                || active_open_key == Some(key.as_str()))
+            && appended.insert(key.as_str())
+        {
+            suffix.push(',');
+            suffix.push_str(&serde_json::to_string(key)?);
+            suffix.push(':');
+            suffix.push_str(&serde_json::to_string(value)?);
+        }
+    }
+    for (key, value) in arguments {
+        if (!partial.emitted_keys.contains(key)
+            || duplicate_keys.contains(key)
+            || active_open_key == Some(key.as_str()))
+            && appended.insert(key.as_str())
+        {
+            suffix.push(',');
+            suffix.push_str(&serde_json::to_string(key)?);
+            suffix.push(':');
+            suffix.push_str(&serde_json::to_string(value)?);
+        }
+    }
+    suffix.push('}');
+    Ok(suffix)
 }
 
 impl InvokeEmitter for DeepSeekV41 {
+    fn parse_partial_invoke(
+        &mut self,
+        invoke: &str,
+        tool_index: usize,
+    ) -> anyhow::Result<Option<ToolCallDelta>> {
+        if self
+            .partial
+            .as_ref()
+            .is_some_and(|partial| partial.tool_index != tool_index)
+        {
+            self.partial = None;
+        }
+        if self.partial.is_none() {
+            let Some((name, body)) = parse_invoke_header(invoke) else {
+                return Ok(None);
+            };
+            if !self.tools.iter().any(|tool| tool.name == name) {
+                return Ok(None);
+            }
+            let body_start = invoke.len() - body.len();
+            self.partial = Some(PartialInvoke {
+                tool_index,
+                name: name.to_string(),
+                header_emitted: false,
+                emitted_json: String::new(),
+                emitted_keys: HashSet::new(),
+                scan_cursor: body_start,
+                seen_parameters: HashSet::new(),
+                active: None,
+                blocked: false,
+            });
+        }
+
+        let partial = self.partial.as_mut().expect("initialized above");
+        let mut arguments = String::new();
+
+        if !partial.blocked {
+            loop {
+                match partial.active.as_mut() {
+                    Some(ActiveParameter::String(active)) => {
+                        if let Some(rel_end) =
+                            invoke[active.close_scan_cursor..].find(PARAMETER_END)
+                        {
+                            let abs_end = active.close_scan_cursor + rel_end;
+                            if !active.opener_pending.is_empty() {
+                                arguments.push_str(&active.opener_pending);
+                                active.opener_pending.clear();
+                                partial.emitted_keys.insert(active.name.clone());
+                            }
+                            if !active.trailing_whitespace.is_empty() {
+                                arguments
+                                    .push_str(&json_string_fragment(&active.trailing_whitespace));
+                                active.trailing_whitespace.clear();
+                            }
+                            if active.value_cursor < abs_end {
+                                arguments.push_str(&json_string_fragment(
+                                    &invoke[active.value_cursor..abs_end],
+                                ));
+                            }
+                            arguments.push('"');
+                            partial.scan_cursor = abs_end + PARAMETER_END.len();
+                            partial.active = None;
+                            continue;
+                        }
+                        if active.paused {
+                            active.close_scan_cursor = next_scan_start(invoke, PARAMETER_END.len())
+                                .max(active.value_cursor);
+                            break;
+                        }
+                        let value = &invoke[active.value_cursor..];
+                        let stop_at = [INVOKE_END, BLOCK_END, PARAMETER_START]
+                            .into_iter()
+                            .filter_map(|marker| value.find(marker))
+                            .min();
+                        if let Some(stop_rel) = stop_at {
+                            append_string_fragment(
+                                active,
+                                &value[..stop_rel],
+                                &mut partial.emitted_keys,
+                                &mut arguments,
+                            );
+                            active.value_cursor += stop_rel;
+                            active.paused = true;
+                            active.close_scan_cursor = next_scan_start(invoke, PARAMETER_END.len())
+                                .max(active.value_cursor);
+                            break;
+                        }
+                        let holdback = marker_prefix_suffix_len(
+                            value,
+                            [PARAMETER_END, INVOKE_END, BLOCK_END, PARAMETER_START],
+                        );
+                        let safe_end = value.len() - holdback;
+                        append_string_fragment(
+                            active,
+                            &value[..safe_end],
+                            &mut partial.emitted_keys,
+                            &mut arguments,
+                        );
+                        active.value_cursor += safe_end;
+                        active.close_scan_cursor = active.value_cursor;
+                        break;
+                    }
+                    Some(ActiveParameter::NonString {
+                        name,
+                        value_start,
+                        close_scan_cursor,
+                    }) => {
+                        if let Some(rel_end) = invoke[*close_scan_cursor..].find(PARAMETER_END) {
+                            let abs_end = *close_scan_cursor + rel_end;
+                            let value = parse_non_string_value(&invoke[*value_start..abs_end]);
+                            if partial.emitted_json.is_empty() && arguments.is_empty() {
+                                arguments.push('{');
+                            } else {
+                                arguments.push(',');
+                            }
+                            arguments.push_str(&serde_json::to_string(name)?);
+                            arguments.push(':');
+                            arguments.push_str(&serde_json::to_string(&value)?);
+                            partial.emitted_keys.insert(name.clone());
+                            partial.scan_cursor = abs_end + PARAMETER_END.len();
+                            partial.active = None;
+                            continue;
+                        }
+                        *close_scan_cursor =
+                            next_scan_start(invoke, PARAMETER_END.len()).max(*value_start);
+                        break;
+                    }
+                    None => {
+                        let Some(rel_start) = invoke[partial.scan_cursor..].find(PARAMETER_START)
+                        else {
+                            partial.scan_cursor = next_scan_start(invoke, PARAMETER_START.len())
+                                .max(partial.scan_cursor);
+                            break;
+                        };
+                        let param_start = partial.scan_cursor + rel_start;
+                        partial.scan_cursor = param_start;
+                        let (raw_param_name, is_string, value_slice) =
+                            match parse_parameter_header(&invoke[param_start..]) {
+                                ParameterHeader::Incomplete => break,
+                                ParameterHeader::Invalid => {
+                                    partial.blocked = true;
+                                    break;
+                                }
+                                ParameterHeader::Complete {
+                                    raw_name,
+                                    is_string,
+                                    value,
+                                } => (raw_name, is_string, value),
+                            };
+                        let param_name = resolve_parameter_key(raw_param_name, |key| {
+                            tool_declares_parameter(&self.tools, &partial.name, key)
+                        });
+                        if param_name.is_empty() || partial.seen_parameters.contains(param_name) {
+                            partial.blocked = true;
+                            break;
+                        }
+                        let value_start = invoke.len() - value_slice.len();
+                        partial.seen_parameters.insert(param_name.to_string());
+                        if is_string {
+                            let mut opener = String::new();
+                            if partial.emitted_json.is_empty() && arguments.is_empty() {
+                                opener.push('{');
+                            } else {
+                                opener.push(',');
+                            }
+                            opener.push_str(&serde_json::to_string(param_name)?);
+                            opener.push_str(":\"");
+                            partial.active = Some(ActiveParameter::String(ActiveStringParameter {
+                                name: param_name.to_string(),
+                                value_cursor: value_start,
+                                close_scan_cursor: value_start,
+                                trailing_whitespace: String::new(),
+                                opener_pending: opener,
+                                paused: false,
+                            }));
+                        } else {
+                            partial.active = Some(ActiveParameter::NonString {
+                                name: param_name.to_string(),
+                                value_start,
+                                close_scan_cursor: value_start,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let emit_header = !partial.header_emitted;
+        if !emit_header && arguments.is_empty() {
+            return Ok(None);
+        }
+        if emit_header {
+            partial.header_emitted = true;
+        }
+        partial.emitted_json.push_str(&arguments);
+        Ok(Some(ToolCallDelta {
+            tool_index,
+            name: emit_header.then(|| partial.name.clone()),
+            arguments,
+            complete: false,
+        }))
+    }
+
     fn parse_invoke(
         &mut self,
         invoke: &str,
         tool_index: usize,
     ) -> anyhow::Result<Option<ToolCallDelta>> {
+        let partial = self.partial.take();
         let Some((name, body)) = parse_invoke_header(invoke) else {
             tracing::warn!(
                 family = "deepseek_v41",
@@ -362,6 +745,8 @@ impl InvokeEmitter for DeepSeekV41 {
         };
         let body = body.strip_suffix(INVOKE_END).unwrap_or(body);
         let mut arguments = Map::new();
+        let mut source_order = Vec::new();
+        let mut duplicate_keys = HashSet::new();
         let mut cursor = 0;
         while let Some(rel_start) = body[cursor..].find(PARAMETER_START) {
             let start = cursor + rel_start;
@@ -394,6 +779,11 @@ impl InvokeEmitter for DeepSeekV41 {
             };
             // Last-write-wins on duplicate parameter names (matches JSON and DeepSeek V4 DSML).
             if !param_name.is_empty() {
+                if arguments.contains_key(param_name) {
+                    duplicate_keys.insert(param_name.to_string());
+                } else {
+                    source_order.push(param_name.to_string());
+                }
                 arguments.insert(param_name.to_string(), value);
             }
             cursor = next_cursor;
@@ -403,12 +793,33 @@ impl InvokeEmitter for DeepSeekV41 {
         {
             arguments = object;
         }
+        let serialized = serialize_arguments_in_order(&arguments, &source_order)?;
+        if let Some(partial) = partial
+            && partial.tool_index == tool_index
+            && partial.header_emitted
+        {
+            let suffix = if serialized.starts_with(&partial.emitted_json) {
+                serialized[partial.emitted_json.len()..].to_string()
+            } else {
+                reconcile_diverged_arguments(&partial, &arguments, &source_order, &duplicate_keys)?
+            };
+            return Ok(Some(ToolCallDelta {
+                tool_index,
+                name: None,
+                arguments: suffix,
+                complete: true,
+            }));
+        }
         Ok(Some(ToolCallDelta {
             tool_index,
             name: Some(name.to_string()),
-            arguments: serde_json::to_string(&arguments)?,
+            arguments: serialized,
             complete: true,
         }))
+    }
+
+    fn reset(&mut self) {
+        self.partial = None;
     }
 }
 
@@ -1015,6 +1426,515 @@ mod tests {
             vec![UnifiedEvent::ToolCall {
                 name: "search".into(),
                 arguments: serde_json::json!({"query": "rust"}),
+            }]
+        );
+    }
+
+    fn declared_tools() -> Vec<Tool> {
+        vec![
+            Tool {
+                name: "Bash".into(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"}
+                    }
+                }),
+                strict: None,
+            },
+            Tool {
+                name: "weather".into(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "options": {"type": "object"}
+                    }
+                }),
+                strict: None,
+            },
+            Tool {
+                name: "create_file".into(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "flags": {"type": "object"},
+                        "content": {"type": "string"},
+                        "ok": {"type": "boolean"},
+                        "empty": {"type": "null"}
+                    }
+                }),
+                strict: None,
+            },
+            Tool {
+                name: "run".into(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"},
+                        "x": {"type": "string"},
+                        "a": {"type": "string"},
+                        "b": {"type": "string"},
+                        "c": {"type": "string"}
+                    }
+                }),
+                strict: None,
+            },
+            Tool {
+                name: "done".into(),
+                description: None,
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+                strict: None,
+            },
+        ]
+    }
+
+    fn stream_chars_with_tools(tools: &[Tool], input: &str) -> UnifiedParserOutput {
+        let mut parser = deepseek_v41_unified(tools);
+        let mut output = UnifiedParserOutput::default();
+        for ch in input.chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut output)
+                .unwrap();
+        }
+        output.append(&mut parser.finish().unwrap());
+        output
+    }
+
+    fn parse_whole_with_tools(tools: &[Tool], input: &str) -> UnifiedParserOutput {
+        let mut parser = deepseek_v41_unified(tools);
+        let mut output = UnifiedParserOutput::default();
+        parser.parse_into(input, &mut output).unwrap();
+        output.append(&mut parser.finish().unwrap());
+        output
+    }
+
+    fn call_deltas(output: &UnifiedParserOutput) -> Vec<&ToolCallDelta> {
+        output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                crate::unified::UnifiedParserEvent::ToolCall(delta) => Some(delta),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_stream_matches_batch_exact(tools: &[Tool], input: &str) {
+        let batch = parse_whole_with_tools(tools, input);
+        let batch_assembled = batch.assembled();
+        let batch_raw = batch.tool_arguments_raw();
+
+        let streamed = stream_chars_with_tools(tools, input);
+        assert_eq!(streamed.assembled(), batch_assembled, "1-char assembled");
+        assert_eq!(
+            streamed.tool_arguments_raw(),
+            batch_raw,
+            "1-char raw JSON arguments must match batch byte-for-byte"
+        );
+
+        for split in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
+            let mut parser = deepseek_v41_unified(tools);
+            let mut out = UnifiedParserOutput::default();
+            parser.parse_into(&input[..split], &mut out).unwrap();
+            parser.parse_into(&input[split..], &mut out).unwrap();
+            out.append(&mut parser.finish().unwrap());
+            assert_eq!(out.assembled(), batch_assembled, "split {split} assembled");
+            assert_eq!(
+                out.tool_arguments_raw(),
+                batch_raw,
+                "split {split} raw JSON arguments"
+            );
+        }
+    }
+
+    #[test]
+    fn streams_tool_name_immediately_on_invoke_header_close() {
+        let tools = declared_tools();
+        let mut parser = deepseek_v41_unified(&tools);
+        let mut output = UnifiedParserOutput::default();
+
+        let header = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">";
+        for ch in header.chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut output)
+                .unwrap();
+        }
+        let deltas = call_deltas(&output);
+        assert_eq!(
+            deltas,
+            vec![&ToolCallDelta {
+                tool_index: 0,
+                name: Some("Bash".into()),
+                arguments: String::new(),
+                complete: false,
+            }],
+            "tool name header must emit immediately once <｜DSML｜ invoke name=\"Bash\"> closes"
+        );
+
+        let rest = "\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        for ch in rest.chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut output)
+                .unwrap();
+        }
+        output.append(&mut parser.finish().unwrap());
+
+        let all_deltas = call_deltas(&output);
+        assert_eq!(
+            all_deltas.iter().filter(|d| d.name.is_some()).count(),
+            1,
+            "name must appear on the first delta only"
+        );
+        assert!(all_deltas.last().unwrap().complete);
+        assert_eq!(
+            output.tool_arguments_raw().get(&0).map(String::as_str),
+            Some(r#"{"command":"echo hi"}"#)
+        );
+        assert_eq!(
+            output.assembled(),
+            vec![UnifiedEvent::ToolCall {
+                name: "Bash".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn streams_string_arguments_incrementally_with_escapes_and_unicode() {
+        let tools = declared_tools();
+        let value = "Montréal \"café\" \\ path\n\t東京 🚀 with substantial remaining content";
+        let input = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">{value}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+
+        // Stream up to 20 bytes before </｜DSML｜ parameter> and verify incremental emission.
+        let param_close = input.find(PARAMETER_END).unwrap();
+        let mut parser = deepseek_v41_unified(&tools);
+        let mut partial_out = UnifiedParserOutput::default();
+        for ch in input[..param_close - 20].chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut partial_out)
+                .unwrap();
+        }
+        let partial_deltas = call_deltas(&partial_out);
+        assert!(
+            partial_deltas
+                .iter()
+                .any(|d| d.name.as_deref() == Some("weather")),
+            "name delta must arrive before parameter close"
+        );
+        let non_empty_arg_deltas = partial_deltas
+            .iter()
+            .filter(|d| !d.arguments.is_empty())
+            .count();
+        assert!(
+            non_empty_arg_deltas >= 3,
+            "expected multiple incremental argument deltas before close, got {partial_deltas:?}"
+        );
+        let partial_args: String = partial_deltas
+            .iter()
+            .map(|d| d.arguments.as_str())
+            .collect();
+        assert!(partial_args.contains(r#"Montréal \"café\" \\ path\n\t東京 🚀"#));
+        assert!(partial_deltas.iter().all(|d| !d.complete));
+        assert!(!partial_args.contains(PARAMETER_END));
+
+        assert_stream_matches_batch_exact(&tools, &input);
+    }
+
+    #[test]
+    fn streams_mixed_string_and_non_string_parameters_in_source_order() {
+        let tools = declared_tools();
+        let body = "A long report body that must stream even after non-string parameters.";
+        let input = format!(
+            concat!(
+                "<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"create_file\">\n",
+                "<｜DSML｜ parameter name=\"path\" string=\"true\">/app/report.md</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"days\" string=\"false\">345</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"flags\" string=\"false\">{{\"z\":true,\"a\":[1,null]}}</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"content\" string=\"true\">{body}</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"ok\" string=\"false\">True</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"empty\" string=\"false\">None</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls>"
+            ),
+            body = body
+        );
+
+        // Non-string `days` must not emit partial digits before its </｜DSML｜ parameter> closes.
+        let mid_days = input.find("345").unwrap() + 2;
+        let mut parser = deepseek_v41_unified(&tools);
+        let mut mid_days_out = UnifiedParserOutput::default();
+        for ch in input[..mid_days].chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut mid_days_out)
+                .unwrap();
+        }
+        let mid_days_emitted: String = call_deltas(&mid_days_out)
+            .iter()
+            .map(|d| d.arguments.as_str())
+            .collect();
+        assert_eq!(mid_days_emitted, r#"{"path":"/app/report.md""#);
+
+        // `content` after non-string parameters must still stream before </｜DSML｜ invoke>.
+        let before_invoke_close = input.find(INVOKE_END).unwrap();
+        for ch in input[mid_days..before_invoke_close].chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut mid_days_out)
+                .unwrap();
+        }
+        let emitted: String = call_deltas(&mid_days_out)
+            .iter()
+            .map(|d| d.arguments.as_str())
+            .collect();
+        assert!(
+            emitted.contains(r#""days":345,"flags":"#)
+                && emitted.contains(r#""content":"A long report body"#),
+            "unexpected streamed prefix: {emitted}"
+        );
+
+        assert_stream_matches_batch_exact(&tools, &input);
+    }
+
+    #[test]
+    fn streams_embedded_closing_tags_and_whitespace_verbatim_with_declared_tools() {
+        let tools = declared_tools();
+        let value = "  leading X</｜DSML｜ calls>Y</｜DSML｜ invoke>Z\n ";
+        let input = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">{value}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        assert_stream_matches_batch_exact(&tools, &input);
+    }
+
+    #[test]
+    fn streams_empty_and_whitespace_only_string_parameters() {
+        let tools = declared_tools();
+        let input = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+            "<｜DSML｜ parameter name=\"a\" string=\"true\"></｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"b\" string=\"true\">   </｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"c\" string=\"true\">long tail that streams</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+        let before_close = input.find(INVOKE_END).unwrap();
+        let mut parser = deepseek_v41_unified(&tools);
+        let mut partial = UnifiedParserOutput::default();
+        for ch in input[..before_close].chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut partial)
+                .unwrap();
+        }
+        let emitted: String = call_deltas(&partial)
+            .iter()
+            .map(|d| d.arguments.as_str())
+            .collect();
+        assert_eq!(emitted, r#"{"a":"","b":"   ","c":"long tail that streams""#);
+        assert_stream_matches_batch_exact(&tools, input);
+    }
+
+    #[test]
+    fn streams_zero_arg_and_raw_json_invokes_with_declared_tools() {
+        let tools = declared_tools();
+        assert_stream_matches_batch_exact(
+            &tools,
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"done\"></｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+        assert_stream_matches_batch_exact(
+            &tools,
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">{\"cmd\":\"ls\"}</｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+    }
+
+    #[test]
+    fn duplicate_parameter_keys_reconcile_to_valid_json_matching_batch_value() {
+        let tools = declared_tools();
+        let cases = [
+            concat!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">first</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">second</｜DSML｜ parameter>",
+                "</｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+            concat!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+                "<｜DSML｜ parameter name=\"a\" string=\"true\">keep</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">first</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">second</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"b\" string=\"false\">42</｜DSML｜ parameter>",
+                "</｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+            concat!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+                "<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"x\" string=\"false\">2</｜DSML｜ parameter>",
+                "</｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+            concat!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">same</｜DSML｜ parameter>",
+                "<｜DSML｜ parameter name=\"x\" string=\"true\">same</｜DSML｜ parameter>",
+                "</｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+        ];
+        for input in cases {
+            let batch = parse_whole_with_tools(&tools, input);
+            let batch_assembled = batch.assembled();
+
+            let streamed = stream_chars_with_tools(&tools, input);
+            assert_eq!(streamed.assembled(), batch_assembled, "1-char: {input}");
+            let raw = streamed.tool_arguments_raw();
+            let parsed: Value = serde_json::from_str(raw.get(&0).unwrap())
+                .expect("streamed duplicate-key JSON must parse cleanly");
+            let batch_parsed: Value =
+                serde_json::from_str(batch.tool_arguments_raw().get(&0).unwrap()).unwrap();
+            assert_eq!(parsed, batch_parsed, "1-char JSON value: {input}");
+
+            for split in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
+                let mut parser = deepseek_v41_unified(&tools);
+                let mut out = UnifiedParserOutput::default();
+                parser.parse_into(&input[..split], &mut out).unwrap();
+                parser.parse_into(&input[split..], &mut out).unwrap();
+                out.append(&mut parser.finish().unwrap());
+                assert_eq!(out.assembled(), batch_assembled, "split {split}: {input}");
+                let split_val: Value =
+                    serde_json::from_str(out.tool_arguments_raw().get(&0).unwrap())
+                        .expect("split duplicate-key JSON must parse cleanly");
+                assert_eq!(split_val, batch_parsed, "split {split} value: {input}");
+            }
+        }
+    }
+
+    #[test]
+    fn unclosed_malformed_and_truncated_invokes_with_declared_tools() {
+        let tools = declared_tools();
+        // Truncated invoke at EOF emits only incomplete deltas and assembles to empty.
+        let truncated = "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">echo hi";
+        let out = stream_chars_with_tools(&tools, truncated);
+        let deltas = call_deltas(&out);
+        assert!(!deltas.is_empty());
+        assert!(deltas.iter().all(|d| !d.complete));
+        assert!(out.assembled().is_empty());
+
+        // Unclosed final parameter with trailing whitespace before </｜DSML｜ invoke>.
+        let unclosed_param = "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">echo hi   </｜DSML｜ invoke></｜DSML｜ calls>";
+        assert_stream_matches_batch_exact(&tools, unclosed_param);
+
+        // Invalid empty-named parameter followed by a valid parameter.
+        let empty_param_name = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">",
+            "<｜DSML｜ parameter name=\"\" string=\"true\">bad</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"cmd\" string=\"true\">ok</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+        assert_stream_matches_batch_exact(&tools, empty_param_name);
+    }
+
+    #[test]
+    fn multi_call_turn_and_reset_isolation_with_declared_tools() {
+        let tools = declared_tools();
+        let multi = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"Bash\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "<｜DSML｜ invoke name=\"weather\">\n",
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>",
+        );
+        assert_stream_matches_batch_exact(&tools, multi);
+        let streamed = stream_chars_with_tools(&tools, multi);
+        let deltas = call_deltas(&streamed);
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|d| d.tool_index == 0 && d.name.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|d| d.tool_index == 1 && d.name.as_deref() == Some("weather"))
+                .count(),
+            1
+        );
+
+        // Reset mid-invoke clears partial state cleanly so the next stream starts fresh at index 0.
+        let mut parser = deepseek_v41_unified(&tools);
+        let mut abandoned = UnifiedParserOutput::default();
+        parser
+            .parse_into(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"Bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">rm -rf",
+                &mut abandoned,
+            )
+            .unwrap();
+        assert!(!call_deltas(&abandoned).is_empty());
+        let _ = parser.reset();
+
+        let mut fresh = UnifiedParserOutput::default();
+        for ch in multi.chars() {
+            parser
+                .parse_into(ch.encode_utf8(&mut [0; 4]), &mut fresh)
+                .unwrap();
+        }
+        fresh.append(&mut parser.finish().unwrap());
+        assert_eq!(
+            fresh.assembled(),
+            parse_whole_with_tools(&tools, multi).assembled()
+        );
+        assert_eq!(
+            fresh.tool_arguments_raw(),
+            parse_whole_with_tools(&tools, multi).tool_arguments_raw()
+        );
+    }
+
+    #[test]
+    fn resolved_parameter_key_and_undeclared_tool_streaming() {
+        let tools = vec![Tool {
+            name: "search".into(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    " pad ": {"type": "string"}
+                }
+            }),
+            strict: None,
+        }];
+        let input = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"search\">",
+            "<｜DSML｜ parameter name=\" query \" string=\"true\">rust</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\" pad \" string=\"true\">spaced</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+        assert_stream_matches_batch_exact(&tools, input);
+
+        // Undeclared tool does not stream partial deltas before invoke close.
+        let undeclared = "<｜DSML｜ calls><｜DSML｜ invoke name=\"other\"><｜DSML｜ parameter name=\"x\" string=\"true\">hello";
+        let mut parser = deepseek_v41_unified(&tools);
+        assert!(parser.push(undeclared).unwrap().is_empty());
+        let closed = parser
+            .push("</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>")
+            .unwrap();
+        let output: UnifiedParserOutput = closed.into_iter().collect();
+        assert_eq!(
+            output.assembled(),
+            vec![UnifiedEvent::ToolCall {
+                name: "other".into(),
+                arguments: serde_json::json!({"x": "hello"}),
             }]
         );
     }
