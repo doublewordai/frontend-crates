@@ -195,7 +195,7 @@ fn is_python_space(c: char) -> bool {
 /// split before any whitespace or non-whitespace run would exceed [`MAX_RUN_CHARS`]
 /// characters. BPE does not merge across these cuts, so encoding the text whole yields
 /// different ids whenever a cut applies.
-fn for_each_reference_piece<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
+pub(crate) fn for_each_reference_piece<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
     // At most MAX_RUN_CHARS bytes means at most that many characters: no cut applies.
     if text.len() <= MAX_RUN_CHARS {
         f(text);

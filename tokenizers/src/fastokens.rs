@@ -34,6 +34,7 @@ fn fast_encode_segments(
     encoder: &fastokens::Tokenizer,
     segments: &[EncodeSegment<'_>],
     control_ids: &HashSet<u32>,
+    split_reference_pieces: bool,
 ) -> Result<Encoding> {
     // Each segment is encoded once and its ids joined, which is what
     // `fastokens` does itself: neither tokenizer here keeps the truncation or
@@ -41,13 +42,31 @@ fn fast_encode_segments(
     let mut ids = Vec::new();
     for segment in segments {
         let start = ids.len();
-        let segment_ids: Vec<u32> = encoder
-            .encode_segments_unpadded(&[fastokens::EncodeSegment {
-                text: segment.text,
-                allow_special: segment.allow_special,
-            }])
-            .map_err(|e| Error::msg(format!("Fastokens segmented encode error: {e}")))?;
-        ids.extend(segment_ids);
+        let mut encode_piece = |piece: &str| -> Result<()> {
+            let segment_ids: Vec<u32> = encoder
+                .encode_segments_unpadded(&[fastokens::EncodeSegment {
+                    text: piece,
+                    allow_special: segment.allow_special,
+                }])
+                .map_err(|e| Error::msg(format!("Fastokens segmented encode error: {e}")))?;
+            ids.extend(segment_ids);
+            Ok(())
+        };
+        if split_reference_pieces {
+            let mut piece_err = None;
+            tiktoken::for_each_reference_piece(segment.text, |piece| {
+                if piece_err.is_none()
+                    && let Err(err) = encode_piece(piece)
+                {
+                    piece_err = Some(err);
+                }
+            });
+            if let Some(err) = piece_err {
+                return Err(err);
+            }
+        } else {
+            encode_piece(segment.text)?;
+        }
         if !segment.allow_special {
             crate::reject_control_ids_in_ordinary_segment(&ids[start..], control_ids)?;
         }
@@ -91,7 +110,12 @@ impl Encoder for FastTokenizer {
     }
 
     fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
-        fast_encode_segments(&self.fast_encoder, segments, self.hf_decoder.added_ids())
+        fast_encode_segments(
+            &self.fast_encoder,
+            segments,
+            self.hf_decoder.added_ids(),
+            false,
+        )
     }
 }
 
@@ -141,10 +165,11 @@ impl Tokenizer for FastTokenizer {
 /// [`TikTokenTokenizer::from_file_auto`](crate::TikTokenTokenizer::from_file_auto).
 ///
 /// Plain-text prefix caching ([`CachedTokenizer`](crate::CachedTokenizer)) is rejected for
-/// this backend pending validation of the full cache matrix. In fastokens 0.3.4, the
+/// this backend pending validation of the full cache matrix. In fastokens 0.3.4+, the
 /// known Unicode contraction case is consistent across a special-token boundary, but
-/// still differs from tiktoken-rs. Segmented encodes are unaffected by the cache gate:
-/// every segment is encoded on its own with or without a cache.
+/// still differs from tiktoken-rs. Whole-segment caching ([`Tokenizer::validate_segment_cache`])
+/// is safe and enabled: each renderer segment is keyed by its exact `(text, allow_special)`
+/// pair with zero boundary splitting.
 pub struct FastTikTokenTokenizer {
     inner: fastokens::Tokenizer,
     /// Decoding joins raw bytes itself because `fastokens`' decoder returns a lossy `String`,
@@ -155,6 +180,8 @@ pub struct FastTikTokenTokenizer {
     /// Every added-token id, `special: true` or not; see
     /// [`crate::reject_control_ids_in_ordinary_segment`].
     added_ids: HashSet<u32>,
+    /// See [`tiktoken::TiktokenProfile::split_reference_pieces`].
+    split_reference_pieces: bool,
 }
 
 impl FastTikTokenTokenizer {
@@ -199,6 +226,7 @@ impl FastTikTokenTokenizer {
             special_token_ids: skip_ids,
             special_tokens: special_token_strings,
             added_ids,
+            split_reference_pieces: profile.split_reference_pieces,
         })
     }
 
@@ -220,7 +248,12 @@ impl Encoder for FastTikTokenTokenizer {
     }
 
     fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
-        fast_encode_segments(&self.inner, segments, &self.added_ids)
+        fast_encode_segments(
+            &self.inner,
+            segments,
+            &self.added_ids,
+            self.split_reference_pieces,
+        )
     }
 }
 
@@ -250,6 +283,10 @@ impl Tokenizer for FastTikTokenTokenizer {
             "fastokens over tiktoken.model plain-text prefix caching is disabled pending \
              validation of the full cache matrix",
         ))
+    }
+
+    fn validate_segment_cache(&self) -> Result<()> {
+        Ok(())
     }
 
     fn token_to_id(&self, token: &str) -> Result<Option<TokenIdType>> {
@@ -728,14 +765,55 @@ mod tiktoken_parity_tests {
     }
 
     #[test]
-    fn plain_text_prefix_cache_is_rejected() {
+    fn plain_text_prefix_cache_is_rejected_while_segment_cache_works() {
         let fast = FastTikTokenTokenizer::from_file_auto(CONTRACTION_PATH).unwrap();
-        let specials = fast.special_tokens().to_vec();
-        let error = crate::CachedTokenizer::new(std::sync::Arc::new(fast), specials, 1 << 20)
-            .err()
-            .expect("fastokens over tiktoken.model must not be prefix-cached")
+        let error = fast
+            .validate_prefix_cache()
+            .expect_err("fastokens over tiktoken.model must reject plain-text prefix caching")
             .to_string();
         assert!(error.contains("fastokens"), "{error}");
+        assert!(fast.validate_segment_cache().is_ok());
+
+        let specials = fast.special_tokens().to_vec();
+        let cached =
+            crate::CachedTokenizer::new(std::sync::Arc::new(fast), specials, 1 << 20).unwrap();
+
+        // Plain-text encode bypasses L1 prefix caching completely.
+        let plain = format!("<|end_of_msg|> {}", "hello world ".repeat(20));
+        let plain_first = cached.encode(&plain).unwrap();
+        let plain_second = cached.encode(&plain).unwrap();
+        assert_eq!(plain_first.token_ids(), plain_second.token_ids());
+        let stats_after_plain = cached.cache_stats();
+        assert_eq!(stats_after_plain.hits, 0);
+        assert_eq!(stats_after_plain.misses, 0);
+        assert_eq!(stats_after_plain.entries, 0);
+
+        // Segmented encode caches whole >=128 B segments by exact (text, allow_special) key.
+        let long_body = "hello world ".repeat(20);
+        let segments = [
+            EncodeSegment::control("<|end_of_msg|>"),
+            EncodeSegment::ordinary(&long_body),
+        ];
+        let seg_first = cached.encode_segments(&segments).unwrap();
+        let seg_second = cached.encode_segments(&segments).unwrap();
+        assert_eq!(seg_first.token_ids(), seg_second.token_ids());
+        let stats_after_seg = cached.cache_stats();
+        assert_eq!(stats_after_seg.misses, 1);
+        assert_eq!(stats_after_seg.hits, 1);
+        assert_eq!(stats_after_seg.entries, 1);
+    }
+
+    #[test]
+    fn segmented_encode_splits_long_runs_like_tiktoken_reference() {
+        let (reference, fast) = pair();
+        let long_non_ws = "b".to_string() + &"a".repeat(25_000);
+        let long_ws = " ".repeat(25_005) + "tail";
+        for text in [&long_non_ws, &long_ws] {
+            let segs = [EncodeSegment::ordinary(text)];
+            let fast_ids = fast.encode_segments(&segs).unwrap();
+            let ref_ids = reference.encode_segments(&segs).unwrap();
+            assert_eq!(fast_ids.token_ids(), ref_ids.token_ids());
+        }
     }
 
     /// Fastokens 0.3.4 is consistent across this special-token boundary, but still
